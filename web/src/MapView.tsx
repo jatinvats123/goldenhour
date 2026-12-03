@@ -1,13 +1,15 @@
 import { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import type { Hospital, Incident, Unit } from "./types";
+import type { Hospital, Incident, Signal, Unit } from "./types";
 
 interface Props {
   units: Unit[];
   incidents: Incident[];
   hospitals: Hospital[];
   focusId: string | null;
+  signals: Signal[];
+  activeSignals: Signal[];
   onMapDispatch: (lat: number, lon: number, injury: string, severity: number) => void;
 }
 
@@ -34,19 +36,40 @@ function hospitalIcon(h: Hospital) {
   });
 }
 
+// Red: being handled. Violet: waiting in the queue for a free ambulance. Green: handed over.
 function incidentIcon(i: Incident) {
-  const done = i.phase === "HANDED_OVER";
+  const cls = i.phase === "HANDED_OVER" ? " done" : i.phase === "QUEUED" ? " queued" : i.phase === "FAILED" ? " failed" : "";
   return L.divIcon({
     className: "inc-icon",
-    html: `<div class="inc${done ? " done" : ""}"><div class="ring"></div><div class="dot"></div><label>${i.id}</label></div>`,
+    html: `<div class="inc${cls}"><div class="ring"></div><div class="dot"></div><label>${i.id}</label></div>`,
     iconSize: [24, 24], iconAnchor: [12, 12],
   });
 }
 
-export default function MapView({ units, incidents, hospitals, focusId, onMapDispatch }: Props) {
+const PHASE_TEXT: Record<string, string> = {
+  QUEUED: "waiting for a free ambulance", EN_ROUTE: "ambulance en route", ON_SCENE: "on scene",
+  TRANSPORTING: "to hospital", HANDED_OVER: "handed over", FAILED: "could not be dispatched",
+};
+
+const SIGNAL_TEXT: Record<string, string> = {
+  SCHEDULED: "green wave coming", GREEN: "held green for the ambulance", CLEARED: "ambulance has passed",
+};
+
+// A small traffic light: red while the green wave is still coming, green while held for the ambulance,
+// amber once it has passed and the junction goes back to its normal cycle.
+function signalIcon(s: Signal) {
+  const cls = s.state === "GREEN" ? "green" : s.state === "SCHEDULED" ? "sched" : "cleared";
+  return L.divIcon({ className: "sig-icon", html: `<div class="tl ${cls}"><i></i><i></i><i></i></div>`,
+    iconSize: [12, 28], iconAnchor: [6, 14] });
+}
+
+export default function MapView({ units, incidents, hospitals, focusId, signals, activeSignals, onMapDispatch }: Props) {
   const el = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
-  const layers = useRef<{ units: Map<string, L.Marker>; hosp: Map<string, L.Marker>; inc: L.LayerGroup; routes: L.LayerGroup }>();
+  const layers = useRef<{
+    units: Map<string, L.Marker>; hosp: Map<string, L.Marker>; inc: L.LayerGroup; routes: L.LayerGroup;
+    sigBase: L.LayerGroup; sigActive: Map<string, { mk: L.Marker; state: string }>;
+  }>();
   const dispatchRef = useRef(onMapDispatch);
   dispatchRef.current = onMapDispatch;
 
@@ -64,9 +87,10 @@ export default function MapView({ units, incidents, hospitals, focusId, onMapDis
       const lines = g.edges.map((e) => [g.nodes[e[0]], ...e[4], g.nodes[e[1]]] as [number, number][]);
       L.polyline(lines, { color: "#f5b301", weight: 1.2, opacity: 0.22, interactive: false }).addTo(m);
     }).catch(() => undefined);
+    const sigBase = L.layerGroup().addTo(m);
     const routes = L.layerGroup().addTo(m);
     const inc = L.layerGroup().addTo(m);
-    layers.current = { units: new Map(), hosp: new Map(), inc, routes };
+    layers.current = { units: new Map(), hosp: new Map(), inc, routes, sigBase, sigActive: new Map() };
     m.on("click", (ev: L.LeafletMouseEvent) => {
       const { lat, lng } = ev.latlng;
       const box = L.DomUtil.create("div", "map-pop");
@@ -86,6 +110,40 @@ export default function MapView({ units, incidents, hospitals, focusId, onMapDis
     });
     map.current = m;
   }, []);
+
+  // traffic signals (Node.js traffic system): every junction faintly, corridor signals highlighted
+  useEffect(() => {
+    const L_ = layers.current;
+    if (!L_ || !signals.length) return;
+    L_.sigBase.clearLayers();
+    for (const s of signals) {
+      L.circleMarker([s.lat, s.lon], { radius: 3, color: "#0b1017", weight: 1, opacity: 1, fillColor: "#7c8aa0", fillOpacity: 0.85 })
+        .bindTooltip(`<b>Traffic signal</b><br/>${s.name}`, { className: "dark-tip", direction: "top" })
+        .addTo(L_.sigBase);
+    }
+    if (el.current) el.current.dataset.signals = String(signals.length);
+  }, [signals]);
+
+  useEffect(() => {
+    const L_ = layers.current;
+    if (!L_ || !map.current) return;
+    const seen = new Set<string>();
+    for (const s of activeSignals) {
+      seen.add(s.id);
+      const tip = `<b>${s.name}</b><br/>${SIGNAL_TEXT[s.state] ?? s.state}${s.unitId ? ` · ${s.unitId}` : ""}`;
+      const cur = L_.sigActive.get(s.id);
+      if (!cur) {
+        const mk = L.marker([s.lat, s.lon], { icon: signalIcon(s), zIndexOffset: 600, keyboard: false })
+          .bindTooltip(tip, { className: "dark-tip", direction: "top", offset: [0, -14] }).addTo(map.current);
+        L_.sigActive.set(s.id, { mk, state: s.state });
+      } else if (cur.state !== s.state) {
+        cur.mk.setIcon(signalIcon(s));
+        cur.mk.setTooltipContent(tip);
+        cur.state = s.state;
+      }
+    }
+    for (const [id, v] of L_.sigActive) if (!seen.has(id)) { v.mk.remove(); L_.sigActive.delete(id); }
+  }, [activeSignals]);
 
   // hospitals
   useEffect(() => {
@@ -143,7 +201,8 @@ export default function MapView({ units, incidents, hospitals, focusId, onMapDis
         }).addTo(L_.routes);
       }
       L.marker([i.lat, i.lon], { icon: incidentIcon(i), zIndexOffset: active ? 800 : 0, opacity: active ? 1 : 0.45 })
-        .bindTooltip(`<b>${i.id}</b> ${i.summary}<br/>${i.phase} · ${i.hospitalName}`, { className: "dark-tip", direction: "top" })
+        .bindTooltip(`<b>${i.id}</b> ${i.summary}<br/>${PHASE_TEXT[i.phase] ?? i.phase}${i.hospitalName ? ` · ${i.hospitalName}` : ""}`,
+          { className: "dark-tip", direction: "top" })
         .addTo(L_.inc);
     }
   }, [incidents]);
@@ -154,7 +213,9 @@ export default function MapView({ units, incidents, hospitals, focusId, onMapDis
     const i = incidents.find((x) => x.id === focusId);
     if (!i) return; // not in the snapshot yet; try again on the next poll
     flown.current = focusId;
-    const pts: L.LatLngExpression[] = [[i.lat, i.lon], [i.hospitalLat, i.hospitalLon], ...(i.routeToScene ?? []).slice(-1)];
+    // A queued call has no ambulance or hospital yet: just the scene.
+    const pts: L.LatLngExpression[] = [[i.lat, i.lon], ...(i.routeToScene ?? []).slice(0, 1)];
+    if (i.hospitalLat && i.hospitalLon) pts.push([i.hospitalLat, i.hospitalLon]);
     map.current.flyToBounds(L.latLngBounds(pts).pad(0.35), { duration: 0.9, maxZoom: 15 });
   }, [focusId, incidents]);
 

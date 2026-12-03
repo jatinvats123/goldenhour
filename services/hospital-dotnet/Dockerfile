@@ -10,4 +10,4 @@ RUN apt-get update && apt-get install -y /tmp/gg.deb && rm /tmp/gg.deb && rm -rf
 WORKDIR /usr/app
 COPY --from=build /out/ /usr/app/
 EXPOSE 80 81
-CMD ["sh", "-c", "exec gg --modules /usr/app/HospitalNetwork.dll --port 80 --httpPort 81 --mcpBaseClass HospitalNetwork.HospitalRegistry ${GC_PROJECT_KEY:+--projectKey $GC_PROJECT_KEY}"]
+CMD ["sh", "-c", "exec gg --modules /usr/app/HospitalNetwork.dll --port 80 --httpPort 81 --mcpBaseClass HospitalNetwork.HospitalRegistry --gatewayName goldenhour-hospitals ${GC_PROJECT_KEY:+--projectKey $GC_PROJECT_KEY}"]

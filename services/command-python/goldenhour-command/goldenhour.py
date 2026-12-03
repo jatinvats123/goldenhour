@@ -1,31 +1,39 @@
 """GoldenHour Command Engine (Python).
 
 Coordinates a road emergency across systems that were never built to talk to each other:
-  * 108 Emergency Dispatch  - Java   (ambulance fleet)       -> called through a generated Python Graft
-  * District Hospital Network - C#/.NET (ICU beds, blood)   -> called through a generated Python Graft
-  * Gemini                  - understands the caller's message (English / Hindi / Hinglish)
+  * 108 Emergency Dispatch    - Java     (ambulance fleet)          -> called through a generated Python Graft
+  * District Hospital Network - C#/.NET  (ICU beds, blood, transfers) -> called through a generated Python Graft,
+                                          and it calls back into this module through its own NuGet Graft
+  * Traffic signal controller - Node.js  (green corridors)          -> called through a generated Python Graft
+  * Gemini                    - understands the caller's words or voice (English / Hindi / Hinglish)
 
-Graftcode Gateway hosts this module. Every public static method of GoldenHour is therefore:
-  * callable from the browser through a typed npm Graft (no REST endpoint), and
+Graftcode Gateway hosts this module. Every public static method is therefore:
+  * callable from the browser and the phone pages through a typed npm Graft (no REST endpoint), and
   * an MCP tool that any AI agent can use (no MCP server code, the docstring is the tool description).
 """
 from __future__ import annotations
 
+import base64
 import heapq
 import json
 import math
 import os
 import platform
+import random
 import re
+import secrets
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
 SIM_SPEED = float(os.environ.get("SIM_SPEED", "20"))  # simulated seconds per wall-clock second
 SCENE_MINUTES = 4.0  # on-scene stabilisation time (real-world minutes)
 TRAFFIC_FACTOR = 1.35  # free-flow road speeds -> typical Noida traffic
 TURNOUT_MINUTES = 1.0  # crew gets moving
 GOLDEN_HOUR_MIN = 60.0
+CORRIDOR_LEAD_SIM_SEC = 90.0  # a signal turns green this long (real-world seconds) before the ambulance arrives
 
 _LOCK = threading.RLock()
 
@@ -38,24 +46,28 @@ _PAIR_STATS: dict = {}
 
 
 def _record(src: str, dst: str, method: str, ms: float, ok: bool, kind: str = "action", detail: str = "") -> None:
-    _TRACE_SEQ[0] += 1
-    _TRACE.append({"id": _TRACE_SEQ[0], "t": time.time(), "from": src, "to": dst, "method": method,
-                   "ms": round(ms, 2), "ok": ok, "kind": kind, "detail": detail[:140]})
-    key = f"{src}->{dst}"
-    s = _PAIR_STATS.setdefault(key, {"calls": 0, "ms": 0.0})
-    s["calls"] += 1
-    s["ms"] += ms
+    with _LOCK:  # also called from threads that run outside the main lock (slow Gemini calls)
+        _TRACE_SEQ[0] += 1
+        _TRACE.append({"id": _TRACE_SEQ[0], "t": time.time(), "from": src, "to": dst, "method": method,
+                       "ms": round(ms, 2), "ok": ok, "kind": kind, "detail": detail[:140]})
+        key = f"{src}->{dst}"
+        s = _PAIR_STATS.setdefault(key, {"calls": 0, "ms": 0.0})
+        s["calls"] += 1
+        s["ms"] += ms
 
 
 def _call(dst: str, method: str, fn, *args, kind: str = "action", detail: str = ""):
     t0 = time.perf_counter()
-    ok = False
     try:
         out = fn(*args)
-        ok = True
-        return out
-    finally:
-        _record("python", dst, method, (time.perf_counter() - t0) * 1000, ok, kind, detail)
+    except Exception as e:
+        # A Java, .NET or Node.js exception arrives here as an ordinary Python exception with the original
+        # message (e.g. Java's IllegalStateException "UP16-108-03 is busy"); the call log shows it.
+        msg = (str(e).strip().splitlines() or [type(e).__name__])[0][:110]
+        _record("python", dst, method, (time.perf_counter() - t0) * 1000, False, kind, f"{detail} ✗ {msg}".strip())
+        raise
+    _record("python", dst, method, (time.perf_counter() - t0) * 1000, True, kind, detail)
+    return out
 
 
 def _inbound(source: str, method: str, kind: str = "action", detail: str = "") -> None:
@@ -88,6 +100,18 @@ def _hospitals():
 
         _GRAFTS["hospital"] = HospitalRegistry
     return _GRAFTS["hospital"]
+
+
+def _traffic():
+    """The traffic signal controller, written in Node.js, imported like the other two."""
+    if "traffic" not in _GRAFTS:
+        from graft_npm_traffic_signals.graft_config import GraftConfig
+
+        GraftConfig.host = os.environ.get("TRAFFIC_HOST", "ws://localhost:7401/ws")
+        from graft_npm_traffic_signals.traffic_signals import TrafficSignals
+
+        _GRAFTS["traffic"] = TrafficSignals
+    return _GRAFTS["traffic"]
 
 
 # ----------------------------------------------------------------------------------------------
@@ -298,19 +322,53 @@ def _rules_parse(text: str) -> dict:
             "summary": summary, "language": "unknown", "parser": "rules"}
 
 
-def _gemini_parse(text: str) -> dict:
+# Free-tier Gemini answers in 0.5-15 s and is sometimes overloaded. The models share one time budget; when
+# it runs out the rule-based parser takes over, so a call is never held up for long on stage.
+GEMINI_MODELS = [m.strip() for m in os.environ.get(
+    "GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite").split(",") if m.strip()]
+GEMINI_BUDGET_MS = int(os.environ.get("GEMINI_BUDGET_MS", "7000"))
+_GENAI: dict = {}
+# The API refuses request deadlines under 10 s, so the budget is enforced here: the request runs on a worker
+# thread and we stop waiting for it when the budget is spent (a late answer is simply dropped).
+_GEMINI_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="gemini")
+
+
+def _genai_client():
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("GEMINI_API_KEY not set")
-    from google import genai
+    if "client" not in _GENAI:
+        from google import genai
+        from google.genai import types
+
+        _GENAI["client"] = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=15000))
+    return _GENAI["client"]
+
+
+def _gemini_generate(contents, budget_ms: int = GEMINI_BUDGET_MS) -> tuple[str, str]:
+    """Ask each configured model in turn for JSON within one time budget; returns (text, model)."""
     from google.genai import types
 
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    landmarks = "\n".join(f"- {k} ({v[0]:.4f}, {v[1]:.4f})" for k, v in _LANDMARKS.items())
-    prompt = f"""You are the call-taker assistant in the Noida (Uttar Pradesh, India) 108 emergency control room.
-Extract structured data from the caller's message. The caller may speak English, Hindi or Hinglish.
-Return ONLY a JSON object with exactly these keys:
-  location_text: string, where the emergency is, in the caller's words translated to English
+    client, last, t0 = _genai_client(), None, time.perf_counter()
+    config = types.GenerateContentConfig(temperature=0.1, response_mime_type="application/json")
+    # Overloaded models answer 503 within a second or two, so there is time to go round the list again.
+    for round_no in range(3):
+        for model in GEMINI_MODELS:
+            left = budget_ms / 1000 - (time.perf_counter() - t0)
+            if left < 1.5:
+                raise last or TimeoutError("Gemini time budget used up")
+            job = _GEMINI_POOL.submit(client.models.generate_content, model=model, contents=contents, config=config)
+            try:
+                return job.result(timeout=left).text, model
+            except FutureTimeout:
+                raise TimeoutError(f"{model} gave no answer within {budget_ms / 1000:.0f} s") from None
+            except Exception as e:  # noqa: BLE001 - overloaded or unavailable: try the next model
+                last = e
+        time.sleep(0.4 * (round_no + 1))
+    raise last or TimeoutError("Gemini time budget used up")
+
+
+_CALL_KEYS = """  location_text: string, where the emergency is, in the caller's words translated to English
   landmark: string, the closest entry from KNOWN LANDMARKS (exact name) or "" if none is close
   lat, lon: numbers, your best estimate of the scene inside Noida
   incident_type: one of road_accident, fire, cardiac, stroke, fall, assault, medical, other
@@ -320,16 +378,21 @@ Return ONLY a JSON object with exactly these keys:
   blood_group: one of A+, A-, B+, B-, O+, O-, AB+, AB-, unknown
   needs_als: boolean, true if an advanced life support ambulance is needed
   summary: string, max 12 words, English, for the hospital emergency department
-  language: string, language of the call
-KNOWN LANDMARKS (name and lat, lon):
-{landmarks}
+  language: string, language of the call"""
 
-CALLER: \"\"\"{text}\"\"\""""
-    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=20000))
-    resp = client.models.generate_content(
-        model=model, contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.1, response_mime_type="application/json"))
-    data = json.loads(resp.text)
+
+def _call_prompt(task: str, extra_keys: str = "") -> str:
+    landmarks = "\n".join(f"- {k} ({v[0]:.4f}, {v[1]:.4f})" for k, v in _LANDMARKS.items())
+    return f"""You are the call-taker assistant in the Noida (Uttar Pradesh, India) 108 emergency control room.
+{task} The caller may speak English, Hindi or Hinglish.
+Return ONLY a JSON object with exactly these keys:
+{_CALL_KEYS}{extra_keys}
+KNOWN LANDMARKS (name and lat, lon):
+{landmarks}"""
+
+
+def _normalize_call(data, words: str, model: str) -> dict:
+    """Gemini's JSON made safe: a known landmark wins, the scene stays inside Noida, fields are in range."""
     if isinstance(data, list):
         data = data[0]
     lm = data.get("landmark") or ""
@@ -340,7 +403,7 @@ CALLER: \"\"\"{text}\"\"\""""
     except (TypeError, ValueError):
         lat, lon = _CENTER
     if not _in_bbox(lat, lon):
-        lat, lon = _LANDMARKS.get(_match_landmark(text) or "", _CENTER)
+        lat, lon = _LANDMARKS.get(_match_landmark(words) or "", _CENTER)
     data["lat"], data["lon"] = lat, lon
     data["category"] = data.get("category") if data.get("category") in _CATEGORIES else "trauma"
     data["severity"] = max(1, min(5, int(data.get("severity") or 3)))
@@ -348,6 +411,30 @@ CALLER: \"\"\"{text}\"\"\""""
     data["blood_group"] = data.get("blood_group") or "unknown"
     data["parser"] = f"gemini ({model})"
     return data
+
+
+def _gemini_parse(text: str) -> dict:
+    prompt = _call_prompt("Extract structured data from the caller's message.") + f'\n\nCALLER: """{text}"""'
+    raw, model = _gemini_generate(prompt)
+    return _normalize_call(json.loads(raw), text, model)
+
+
+# Listening to a recording takes Gemini longer than reading text.
+GEMINI_AUDIO_BUDGET_MS = int(os.environ.get("GEMINI_AUDIO_BUDGET_MS", "12000"))
+
+
+def _gemini_parse_audio(audio: bytes, mime_type: str) -> dict:
+    from google.genai import types
+
+    prompt = _call_prompt(
+        "The attached audio is a recorded emergency call. Listen to it and extract structured data.",
+        "\n  transcript: string, what the caller said, word for word; write Hindi words in Latin letters"
+        "\n  transcript_en: string, the same call translated to English")
+    raw, model = _gemini_generate([types.Part.from_bytes(data=audio, mime_type=mime_type), prompt],
+                                  budget_ms=GEMINI_AUDIO_BUDGET_MS)
+    data = json.loads(raw)
+    data = data[0] if isinstance(data, list) else data
+    return _normalize_call(data, str(data.get("transcript") or ""), model)
 
 
 def _understand(text: str) -> dict:
@@ -363,6 +450,55 @@ def _understand(text: str) -> dict:
         _record("python", "gemini", "generate_content", (time.perf_counter() - t0) * 1000, False,
                 detail=f"fallback to rules: {str(e)[:80]}")
     return data
+
+
+def _understand_voice(audio: bytes, mime_type: str, browser_transcript: str) -> dict:
+    """Gemini listens to the recording itself. If it cannot, the browser's own live transcript is parsed
+    by the offline rules, so a spoken call still gets an ambulance."""
+    t0 = time.perf_counter()
+    size = f"{len(audio) / 1024:.0f} KB {mime_type.split(';')[0]}"
+    try:
+        if len(audio) < 2000:
+            raise ValueError("recording too short")
+        data = _gemini_parse_audio(audio, mime_type)
+        _PARSER_STATUS.update(last="gemini", error="")
+        _record("python", "gemini", "generate_content (voice)", (time.perf_counter() - t0) * 1000, True,
+                detail=f"{size}: {str(data.get('transcript', ''))[:100]}")
+    except Exception as e:  # noqa: BLE001
+        if not browser_transcript.strip():
+            _record("python", "gemini", "generate_content (voice)", (time.perf_counter() - t0) * 1000, False,
+                    detail=f"{size} not understood: {str(e)[:80]}")
+            raise RuntimeError(f"Could not understand the recording ({str(e)[:80]})") from e
+        data = _rules_parse(browser_transcript)
+        data["transcript"] = browser_transcript
+        _PARSER_STATUS.update(last="rules", error=str(e)[:200])
+        _record("python", "gemini", "generate_content (voice)", (time.perf_counter() - t0) * 1000, False,
+                detail=f"fallback to the browser transcript: {str(e)[:70]}")
+    data["voice"] = True
+    return data
+
+
+def _as_bytes(audio) -> bytes:
+    """Audio as the Graft delivers it: bytes, a list of byte values, or base64 text."""
+    if isinstance(audio, (bytes, bytearray, memoryview)):
+        return bytes(audio)
+    if isinstance(audio, str):
+        return base64.b64decode(audio)
+    return bytes(audio)
+
+
+def _nearest_landmark(lat: float, lon: float, max_km: float = 1.5) -> str:
+    name, (llat, llon) = min(_LANDMARKS.items(), key=lambda kv: _haversine_km((lat, lon), kv[1]))
+    return name if _haversine_km((lat, lon), (llat, llon)) <= max_km else ""
+
+
+def _apply_gps(info: dict, lat: float, lon: float) -> dict:
+    """A caller reporting from the phone page shares GPS: that beats any place named in the words."""
+    if lat and lon and _in_bbox(float(lat), float(lon)):
+        near = _nearest_landmark(float(lat), float(lon))
+        info.update(lat=float(lat), lon=float(lon), gps=True, landmark=near,
+                    location_text=f"caller's phone GPS{f', near {near}' if near else ''}")
+    return info
 
 
 def _resolve_location(location: str):
@@ -385,6 +521,45 @@ def _resolve_location(location: str):
 _INCIDENTS: dict = {}
 _INC_SEQ = [0]
 _CACHE: dict = {"fleet": [], "fleet_t": 0.0, "runtimes": {}}
+
+# Calls from the control room are understood and dispatched on a background thread. The gateway runs this
+# module's calls one at a time, so a call that waited on Gemini inside the gateway would pause the live map.
+_CALLS: dict = {}
+_CALL_SEQ = [0]
+_SHIFT = [0]  # bumped by every new shift, so background work from the old shift stops
+
+
+def _start_call(text: str, source: str, understand, voice: bool = False, **plan_kw) -> str:
+    """Register a call and handle it in the background; returns its id (CALL-001) at once."""
+    with _LOCK:
+        _CALL_SEQ[0] += 1
+        cid = f"CALL-{_CALL_SEQ[0]:03d}"
+        _CALLS[cid] = {"id": cid, "text": text[:200], "source": source, "status": "understanding",
+                       "startedAt": time.time(), "incident": None, "error": "", "parser": "", "voice": voice}
+    threading.Thread(target=_finish_call, args=(cid, text, source, understand, plan_kw), daemon=True,
+                     name=cid).start()
+    return cid
+
+
+def _finish_call(cid: str, text: str, source: str, understand, plan_kw: dict) -> None:
+    try:
+        info = understand()
+        words = str(info.get("transcript") or text)
+        with _LOCK:
+            if cid not in _CALLS:  # a new shift started meanwhile
+                return
+            _CALLS[cid]["text"] = words[:200]
+            _advance()
+            inc = _plan_and_dispatch(info, source, words, **plan_kw)
+            _CALLS[cid].update(status="dispatched", incident=inc["id"], parser=info.get("parser", ""))
+    except Exception as e:  # noqa: BLE001 - shown on the control room's call card
+        with _LOCK:
+            if cid in _CALLS:
+                _CALLS[cid].update(status="failed", error=str(e)[:200])
+
+
+def _recent_calls(now: float) -> list:
+    return [c for c in _CALLS.values() if c["status"] == "understanding" or now - c["startedAt"] < 45]
 
 
 def _real_minutes(secs_wall: float) -> float:
@@ -410,37 +585,79 @@ def _timed(fn, *args):
     return out, (time.perf_counter() - t0) * 1000
 
 
-def _plan_and_dispatch(info: dict, source: str, raw_text: str = "") -> dict:
-    """The whole golden-hour pipeline for one patient. Caller holds _LOCK."""
+def _new_incident(info: dict, source: str, raw_text: str) -> dict:
+    roads = _roads()
+    scene_node = roads.nearest(float(info["lat"]), float(info["lon"]))
+    scene_pt = roads.nodes[scene_node]
+    severity = max(1, min(5, int(info.get("severity", 3))))
+    return {"id": _new_incident_id(), "source": source, "callText": raw_text, "createdAt": time.time(),
+            "category": info.get("category", "trauma"), "severity": severity,
+            "casualties": int(info.get("casualties", 1)), "incidentType": info.get("incident_type", "other"),
+            "summary": info.get("summary", ""), "locationText": info.get("location_text", ""),
+            "landmark": info.get("landmark", ""), "bloodGroup": info.get("blood_group", "unknown"),
+            "parser": info.get("parser", "structured"), "voice": bool(info.get("voice")),
+            "gps": bool(info.get("gps")), "transferFrom": info.get("transfer_from", ""),
+            "lat": scene_pt[0], "lon": scene_pt[1], "phase": "PLANNING", "steps": [], "routeToScene": [],
+            "routeToHospital": [], "unitId": "", "unitLevel": "", "ticket": "", "hospitalId": "",
+            "hospitalName": "", "trackToken": secrets.token_urlsafe(6),
+            "_sceneNode": scene_node, "_needsAls": bool(info.get("needs_als")) or severity >= 4}
+
+
+def _plan_and_dispatch(info: dict, source: str, raw_text: str = "", exclude_hospital: str = "") -> dict:
+    """The whole golden-hour pipeline for one patient. Caller holds _LOCK. When every ambulance is busy the
+    call is queued instead, and _advance dispatches it (most severe first) as soon as a unit is free."""
+    inc = _new_incident(info, source, raw_text)
+    inc["_exclude"] = exclude_hospital
+    return _plan(inc)
+
+
+def _candidates(D, scene_pt, level: str, why: str) -> list:
+    """Free units from 108 Dispatch, nearest first. Graftcode Gateway 1.5.2 fails when a Java method returns
+    an empty object array ("Index 0 out of bounds for length 0"), so Java is only asked when its own fleet
+    list shows a matching free unit."""
+    if not any(u["status"] == "AVAILABLE" and level in ("ANY", u["level"]) for u in _fleet(force=True)):
+        return []
+    try:
+        return _call("java", "AmbulanceDispatch.find_candidates", D.find_candidates, scene_pt[0], scene_pt[1],
+                     level, 6, detail=why)
+    except Exception as e:  # noqa: BLE001
+        if "out of bounds for length 0" in str(e):  # the same gateway bug, if a unit went busy in between
+            return []
+        raise
+
+
+def _round_route(coords: list) -> list:
+    return [[round(a, 5), round(b, 5)] for a, b in coords]
+
+
+def _plan(inc: dict) -> dict:
     roads = _roads()
     D = _dispatch()
     H = _hospitals()
-    inc_id = _new_incident_id()
-    scene = (float(info["lat"]), float(info["lon"]))
-    scene_node = roads.nearest(*scene)
-    scene_pt = roads.nodes[scene_node]
-    category = info.get("category", "trauma")
-    severity = int(info.get("severity", 3))
-    needs_als = bool(info.get("needs_als")) or severity >= 4
-    inc = {"id": inc_id, "source": source, "callText": raw_text, "createdAt": time.time(),
-           "category": category, "severity": severity, "casualties": int(info.get("casualties", 1)),
-           "incidentType": info.get("incident_type", "other"), "summary": info.get("summary", ""),
-           "locationText": info.get("location_text", ""), "landmark": info.get("landmark", ""),
-           "bloodGroup": info.get("blood_group", "unknown"), "parser": info.get("parser", "structured"),
-           "lat": scene_pt[0], "lon": scene_pt[1], "phase": "PLANNING", "steps": [], "routeToScene": [],
-           "routeToHospital": []}
+    inc_id = inc["id"]
+    scene_node = inc["_sceneNode"]
+    scene_pt = (inc["lat"], inc["lon"])
+    category = inc["category"]
+    severity = inc["severity"]
 
     # 1. Ambulance: Java dispatch system proposes units, Python ranks them by real road time.
     t0 = time.perf_counter()
-    level = "ALS" if needs_als else "ANY"
-    units = _call("java", "AmbulanceDispatch.find_candidates", D.find_candidates, scene_pt[0], scene_pt[1], level, 6,
-                  detail=f"{level} near {inc['landmark'] or 'scene'}")
+    level = "ALS" if inc["_needsAls"] else "ANY"
+    units = _candidates(D, scene_pt, level, f"{level} near {inc['landmark'] or 'scene'}")
     if not units and level == "ALS":
         level = "ANY"
-        units = _call("java", "AmbulanceDispatch.find_candidates", D.find_candidates, scene_pt[0], scene_pt[1],
-                      level, 6, detail="no ALS free, widening to any unit")
+        units = _candidates(D, scene_pt, level, "no ALS free, widening to any unit")
     if not units:
-        raise RuntimeError("No ambulance available in the district")
+        if inc["phase"] != "QUEUED":
+            waiting = sum(1 for i in _INCIDENTS.values() if i.get("phase") == "QUEUED")
+            inc.update(phase="QUEUED", queuedAt=time.time())
+            _step(inc, "All ambulances busy: call queued", "java", (time.perf_counter() - t0) * 1000,
+                  f"{waiting} other call(s) waiting; the most severe goes first when a unit is free")
+            _INCIDENTS[inc_id] = inc
+        return inc
+    if inc["phase"] == "QUEUED":
+        _step(inc, f"Unit free after {_real_minutes(time.time() - inc['queuedAt']):.0f} min in the queue", "java",
+              0.0, "the most severe waiting call is dispatched first")
     cand = [{"unitId": u.get_unit_id(), "lat": u.get_lat(), "lon": u.get_lon(), "level": u.get_level()}
             for u in units]
     rev_dist, rev_prev = roads.dijkstra(scene_node, reverse=True)
@@ -456,20 +673,24 @@ def _plan_and_dispatch(info: dict, source: str, raw_text: str = "") -> dict:
     if best is None:
         raise RuntimeError("No ambulance can reach the scene by road")
     unit, eta_scene, unit_node = best
-    route_scene = roads.path_coords(rev_prev, scene_node, unit_node, reverse=True)
+    route_scene = _round_route(roads.path_coords(rev_prev, scene_node, unit_node, reverse=True))
     _step(inc, f"Ambulance {unit['unitId']} ({unit['level']}) chosen, ETA {eta_scene:.0f} min", "java",
           (time.perf_counter() - t0) * 1000, f"{len(cand)} candidates from 108 Dispatch, ranked by road time")
 
     # 2. Hospital: .NET hospital network offers beds, Python ranks by transport time and capability.
+    #    Critical patients (severity 4-5) need ICU; the rest an emergency-department bed.
+    #    A transfer never goes back to the hospital that asked for it.
     t0 = time.perf_counter()
-    offers = _call("dotnet", "HospitalRegistry.find_beds", H.find_beds, category, inc["bloodGroup"], 1,
-                   detail=f"{category} ICU, blood {inc['bloodGroup']}")
-    if not offers:
-        offers = _call("dotnet", "HospitalRegistry.find_beds", H.find_beds, "trauma", inc["bloodGroup"], 1,
-                       detail="no specialty bed, widening to trauma")
-    if not offers:
-        offers = _call("dotnet", "HospitalRegistry.find_beds", H.find_beds, "any", inc["bloodGroup"], 0,
-                       detail="widening to any bed")
+    needs_icu = severity >= 4
+    icu_min = 1 if needs_icu else 0
+    offers: list = []
+    for cat, min_icu, why in ((category, icu_min, f"{category} {'ICU' if needs_icu else 'bed'}, blood {inc['bloodGroup']}"),
+                              ("trauma", icu_min, "no specialty bed, widening to trauma"),
+                              ("any", 0, "widening to any bed")):
+        offers = [o for o in _call("dotnet", "HospitalRegistry.find_beds", H.find_beds, cat, inc["bloodGroup"],
+                                   min_icu, detail=why) if o.hospital_id != inc.get("_exclude")]
+        if offers:
+            break
     if not offers:
         raise RuntimeError("No hospital bed free in the district")
     hosp = [{"id": o.hospital_id, "name": o.hospital_name, "lat": o.lat, "lon": o.lon, "icu": o.icu_free,
@@ -479,7 +700,7 @@ def _plan_and_dispatch(info: dict, source: str, raw_text: str = "") -> dict:
     # score (fewer for critical patients), so a surge spreads out instead of swamping the nearest ED.
     load: dict = {}
     for other in _INCIDENTS.values():
-        if other.get("phase") != "HANDED_OVER":
+        if other.get("phase") != "HANDED_OVER" and other.get("hospitalId"):
             load[other["hospitalId"]] = load.get(other["hospitalId"], 0) + 1
     ranked = []
     for h in hosp:
@@ -497,7 +718,7 @@ def _plan_and_dispatch(info: dict, source: str, raw_text: str = "") -> dict:
         raise RuntimeError("No hospital reachable by road")
     ranked.sort(key=lambda r: r[0])
     _score, eta_hosp, hosp_node, h = ranked[0]
-    route_hosp = roads.path_coords(fwd_prev, scene_node, hosp_node)
+    route_hosp = _round_route(roads.path_coords(fwd_prev, scene_node, hosp_node))
     alternatives = [{"name": r[3]["name"], "eta": round(r[1], 1), "icu": r[3]["icu"]} for r in ranked[1:4]]
     _step(inc, f"{h['name']} selected, transport {eta_hosp:.0f} min", "dotnet",
           (time.perf_counter() - t0) * 1000,
@@ -509,17 +730,42 @@ def _plan_and_dispatch(info: dict, source: str, raw_text: str = "") -> dict:
     ticket, ms = _timed(lambda: _call("java", "AmbulanceDispatch.assign_unit", D.assign_unit, unit["unitId"], inc_id,
                                       h["name"], detail=f"{unit['unitId']} -> {inc_id}"))
     _step(inc, f"Dispatch ticket {ticket} issued", "java", ms, "108 Dispatch marked the unit EN_ROUTE")
+    icu = needs_icu and h["icu"] > 0  # ICU full everywhere: the emergency department takes them
     rsv, ms = _timed(lambda: _call("dotnet", "HospitalRegistry.reserve_bed", H.reserve_bed, h["id"], inc_id,
-                                   category, patient, detail=f"{h['name']} ICU"))
-    _step(inc, f"ICU bed {rsv} held", "dotnet", ms, h["name"])
-    total = eta_scene + SCENE_MINUTES + eta_hosp
-    units_needed = 2 if severity >= 4 and inc["bloodGroup"] != "unknown" else (2 if severity >= 4 else 0)
-    alert, ms = _timed(lambda: _call("dotnet", "HospitalRegistry.pre_alert", H.pre_alert, rsv, int(round(total)),
+                                   category, patient, icu, detail=f"{h['name']} {'ICU' if icu else 'emergency'} bed"))
+    _step(inc, f"{'ICU' if rsv.startswith('ICU') else 'Emergency'} bed {rsv} held", "dotnet", ms,
+          h["name"] + ("" if icu or not needs_icu else " (no ICU bed free in the district)"))
+
+    # 4. Green corridor: the Node.js traffic system holds the signals on both legs green. Dispatch never
+    #    depends on it: if the traffic system is down, the ambulance simply goes without a corridor.
+    corridor = {"signals": 0, "savedMin": 0.0, "note": ""}
+    try:
+        T = _traffic()
+        raw, ms = _timed(lambda: _call(
+            "node", "TrafficSignals.plan_corridor", T.plan_corridor, unit["unitId"], inc_id,
+            json.dumps(route_scene), json.dumps(route_hosp), round(max(0.0, eta_scene - TURNOUT_MINUTES) * 60),
+            round(eta_hosp * 60), detail=f"{unit['unitId']} scene + hospital legs"))
+        plan = json.loads(raw)
+        eta_scene -= plan["scene"]["savedSec"] / 60.0
+        eta_hosp -= plan["hospital"]["savedSec"] / 60.0
+        n = plan["scene"]["count"] + plan["hospital"]["count"]
+        saved_sec = plan["scene"]["savedSec"] + plan["hospital"]["savedSec"]
+        saved = int(saved_sec / 6 + 0.5) / 10  # minutes, rounded half-up like the traffic system's own totals
+        corridor = {"signals": n, "savedMin": saved, "note": plan.get("assumptions", ""),
+                    "sceneSignals": plan["scene"]["count"], "hospitalSignals": plan["hospital"]["count"]}
+        _step(inc, f"Green corridor: {n} signals held green, {saved:.1f} min saved", "node", ms,
+              f"Traffic system (Node.js); assumes {plan.get('assumptions', '')}")
+    except Exception as e:  # noqa: BLE001
+        _step(inc, "Green corridor unavailable, driving without it", "node", 0.0, str(e)[:120])
+    now = time.time()
+    to_go = eta_scene + SCENE_MINUTES + eta_hosp
+    total = _real_minutes(now - inc["createdAt"]) + to_go  # the golden hour counts from the call, queue included
+    units_needed = 2 if severity >= 4 else 0
+    alert, ms = _timed(lambda: _call("dotnet", "HospitalRegistry.pre_alert", H.pre_alert, rsv, int(round(to_go)),
                                      inc["bloodGroup"] if inc["bloodGroup"] != "unknown" else "O-", units_needed,
-                                     detail=f"ETA {total:.0f} min"))
+                                     detail=f"ETA {to_go:.0f} min"))
     _step(inc, "Emergency department pre-alerted", "dotnet", ms, alert)
 
-    now = time.time()
     inc.update({
         "phase": "EN_ROUTE", "unitId": unit["unitId"], "unitLevel": unit["level"], "ticket": ticket,
         "hospitalId": h["id"], "hospitalName": h["name"], "hospitalLat": h["lat"], "hospitalLon": h["lon"],
@@ -528,10 +774,32 @@ def _plan_and_dispatch(info: dict, source: str, raw_text: str = "") -> dict:
         "withinGoldenHour": total <= GOLDEN_HOUR_MIN,
         "routeToScene": route_scene, "routeToHospital": route_hosp,
         "_cumScene": _cumulative(route_scene), "_cumHosp": _cumulative(route_hosp),
-        "legStart": now, "legEnd": now + _wall_seconds(eta_scene), "lastGps": now,
+        "legStart": now, "legEnd": now + _wall_seconds(eta_scene), "lastGps": now, "corridor": corridor,
     })
     _INCIDENTS[inc_id] = inc
+    _start_corridor_leg(inc, "scene")
     return inc
+
+
+def _start_corridor_leg(inc: dict, leg: str) -> None:
+    if not inc.get("corridor", {}).get("signals"):
+        return
+    try:
+        T = _traffic()
+        _call("node", "TrafficSignals.start_leg", T.start_leg, inc["unitId"], leg, inc["legStart"], inc["legEnd"],
+              CORRIDOR_LEAD_SIM_SEC / SIM_SPEED, detail=f"{inc['unitId']} green wave, {leg} leg")
+    except Exception:  # noqa: BLE001 - the corridor is a bonus, never a blocker
+        pass
+
+
+def _end_corridor(inc: dict) -> None:
+    if not inc.get("corridor", {}).get("signals"):
+        return
+    try:
+        _call("node", "TrafficSignals.end_corridor", _traffic().end_corridor, inc["unitId"],
+              detail=f"{inc['unitId']} signals back to normal")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _unit_position(inc: dict, now: float):
@@ -569,6 +837,7 @@ def _advance() -> None:
                        legEnd=inc["legEnd"] + _wall_seconds(inc["etaHospitalMin"]))
             _call("java", "AmbulanceDispatch.update_unit", D.update_unit, inc["unitId"], inc["lat"], inc["lon"],
                   "TRANSPORTING", detail=f"{inc['unitId']} leaving scene")
+            _start_corridor_leg(inc, "hospital")
             phase = "TRANSPORTING"
         if phase == "TRANSPORTING" and now >= inc["legEnd"]:
             inc.update(phase="HANDED_OVER", arrivedHospitalAt=inc["legEnd"])
@@ -580,6 +849,8 @@ def _advance() -> None:
                   inc["hospitalLon"], "AT_HOSPITAL", detail=f"{inc['unitId']} at hospital")
             _call("java", "AmbulanceDispatch.release_unit", D.release_unit, inc["unitId"],
                   detail=f"{inc['unitId']} back in service")
+            _end_corridor(inc)
+            _QUEUE_STATE["dirty"] = True  # a unit is free: the queue gets it first
             continue
         if phase in ("EN_ROUTE", "TRANSPORTING") and now - inc["lastGps"] >= 3.0:
             pos = _unit_position(inc, now)
@@ -587,6 +858,28 @@ def _advance() -> None:
                 inc["lastGps"] = now
                 _call("java", "AmbulanceDispatch.update_unit", D.update_unit, inc["unitId"], pos[0], pos[1], phase,
                       kind="gps", detail=f"{inc['unitId']} GPS")
+    _drain_queue(now)
+
+
+_QUEUE_STATE = {"dirty": False, "next_try": 0.0}
+
+
+def _drain_queue(now: float) -> None:
+    """Queued calls get the next free ambulance, most severe first. Checked when a unit is released, and
+    every few seconds in case one was freed some other way."""
+    queued = [i for i in _INCIDENTS.values() if i.get("phase") == "QUEUED"]
+    if not queued or (not _QUEUE_STATE["dirty"] and now < _QUEUE_STATE["next_try"]):
+        return
+    _QUEUE_STATE.update(dirty=False, next_try=now + 3.0)
+    for inc in sorted(queued, key=lambda i: (-i["severity"], i["createdAt"])):
+        try:
+            _plan(inc)
+        except Exception as e:  # noqa: BLE001 - e.g. no bed anywhere: shown on the incident card
+            inc["phase"] = "FAILED"
+            _step(inc, "Could not be dispatched", "python", 0.0, str(e)[:120])
+            continue
+        if inc["phase"] == "QUEUED":
+            break  # still no unit free
 
 
 def _public_incident(inc: dict, now: float, with_routes: bool = True) -> dict:
@@ -617,24 +910,153 @@ def _runtimes() -> dict:
             "java": _call("java", "AmbulanceDispatch.runtime_info", _dispatch().runtime_info, kind="poll"),
             "dotnet": _call("dotnet", "HospitalRegistry.runtime_info", _hospitals().runtime_info, kind="poll"),
         }
+        try:
+            _CACHE["runtimes"]["node"] = _call("node", "TrafficSignals.runtime_info", _traffic().runtime_info,
+                                               kind="poll")
+        except Exception:  # noqa: BLE001 - traffic system offline
+            _CACHE["runtimes"]["node"] = "offline"
     return _CACHE["runtimes"]
 
 
 def _brief(inc: dict) -> str:
+    if inc.get("phase") == "QUEUED":
+        return (f"{inc['id']}: {inc['summary'] or inc['category']} at {inc['landmark'] or inc['locationText']}. "
+                f"All ambulances are busy: the call is queued and gets the next free unit (most severe first).")
+    if inc.get("phase") == "FAILED":
+        return f"{inc['id']}: could not be dispatched ({inc['steps'][-1]['detail'] if inc['steps'] else 'unknown'})."
+    corridor = inc.get("corridor") or {}
+    green = (f" Green corridor: {corridor['signals']} traffic signals held green, about {corridor['savedMin']} min "
+             f"saved." if corridor.get("signals") else "")
     return (f"{inc['id']}: {inc['summary'] or inc['category']} at {inc['landmark'] or inc['locationText']}. "
             f"Ambulance {inc['unitId']} ({inc['unitLevel']}, ticket {inc['ticket']}) ETA {inc['etaSceneMin']} min; "
             f"patient to {inc['hospitalName']} (bed {inc['reservation']}), transport {inc['etaHospitalMin']} min; "
             f"projected arrival at hospital {inc['projectedTotalMin']} min after the call "
-            f"({'inside' if inc['withinGoldenHour'] else 'OUTSIDE'} the golden hour).")
+            f"({'inside' if inc['withinGoldenHour'] else 'OUTSIDE'} the golden hour).{green}")
+
+
+def _warm_start() -> None:
+    """Runs once when the gateway starts (--initMethod): loads the road network and brings the other three
+    systems in step with this fresh engine (no ambulance, bed or signal held for an incident it never saw),
+    retrying while their gateways are still starting."""
+    t0 = time.perf_counter()
+    _roads()
+    for attempt in range(1, 41):
+        try:
+            with _LOCK:
+                _reset()
+                _runtimes()
+                _fleet(force=True)
+            print(f"[warm start] road network loaded and Java, .NET and Node.js systems in step "
+                  f"after {time.perf_counter() - t0:.1f} s (attempt {attempt})", flush=True)
+            return
+        except Exception as e:  # noqa: BLE001 - another gateway is not up yet
+            _CACHE["runtimes"] = {}
+            if attempt in (1, 10, 25):
+                print(f"[warm start] waiting for the other systems: {str(e).splitlines()[0][:120]}", flush=True)
+            time.sleep(1.5)
+    print("[warm start] gave up waiting; the first call will connect instead", flush=True)
 
 
 def _reset() -> str:
+    _SHIFT[0] += 1
+    _TRACE.clear()  # a clean call log for the new shift; ids keep counting, so screens polling it carry on
+    _PAIR_STATS.clear()
     _INCIDENTS.clear()
+    _CALLS.clear()
+    _TRACK_OPENED.clear()
+    _FESTIVAL_STATE["running"] = False
+    _QUEUE_STATE.update(dirty=False, next_try=0.0)
     _INC_SEQ[0] = 0
+    _CALL_SEQ[0] = 0
     _call("java", "AmbulanceDispatch.reset_fleet", _dispatch().reset_fleet)
     _call("dotnet", "HospitalRegistry.reset_network", _hospitals().reset_network)
+    try:
+        _call("node", "TrafficSignals.reset_signals", _traffic().reset_signals)
+    except Exception:  # noqa: BLE001 - traffic system offline
+        pass
     _CACHE["fleet_t"] = 0.0
-    return json.dumps({"ok": True, "message": "New shift started: fleet and hospital beds reset."})
+    return json.dumps({"ok": True, "message": "New shift started: fleet, hospital beds and traffic signals reset."})
+
+
+# ----------------------------------------------------------------------------------------------
+# Festival night: a scripted rush of calls, more than there are ambulances. Structured data, no Gemini,
+# and the same evening every time so the demo can be rehearsed.
+# ----------------------------------------------------------------------------------------------
+_FESTIVAL = [  # what the caller reported, where, incident type, specialty, severity, casualties, needs ALS
+    ("Firecracker burst in a boy's hand outside the market", "Sector 18 Market", "fire", "burns", 4, 1, True),
+    ("Car hit two people watching fireworks", "Great India Place (Sector 38A)", "road_accident", "trauma", 5, 2, True),
+    ("Gas cylinder blast in a sweet shop kitchen", "Sector 27", "fire", "burns", 5, 3, True),
+    ("Man collapsed with chest pain at a Diwali party", "Sector 44", "cardiac", "cardiac", 5, 1, True),
+    ("Biker hit the divider on the DND Flyway", "DND Flyway (Noida end)", "road_accident", "trauma", 4, 1, True),
+    ("Diya set the curtains on fire, woman burned", "Sector 30", "fire", "burns", 4, 1, True),
+    ("Old man breathless in the firecracker smoke", "Sector 50", "medical", "general", 3, 1, False),
+    ("Child swallowed part of a firecracker, choking", "Sector 121", "medical", "pediatric", 4, 1, True),
+    ("Rocket hit a scooter rider in the face", "Botanical Garden Metro", "road_accident", "trauma", 3, 1, False),
+    ("Fight outside a party, man stabbed", "Sector 104", "assault", "trauma", 4, 1, True),
+    ("Pregnant woman in labour stuck in festival traffic", "Sector 76 Metro", "medical", "obstetric", 4, 1, False),
+    ("Car crash on the flyover, driver trapped", "Mahamaya Flyover", "road_accident", "trauma", 5, 1, True),
+    ("Elderly woman fell down the stairs during puja", "Sector 93", "fall", "neuro", 3, 1, False),
+    ("Firecracker stall caught fire, two vendors burned", "Sector 15 Metro", "fire", "burns", 4, 2, True),
+    ("Head-on collision on the expressway", "Noida-Greater Noida Expressway (Sector 135)", "road_accident", "trauma",
+     5, 2, True),
+    ("Teenager with an asthma attack in heavy smoke", "Sector 62 Metro", "medical", "pediatric", 3, 1, False),
+    ("Man cannot speak, one side of his face drooping", "Sector 128", "stroke", "neuro", 4, 1, True),
+    ("Balcony fire, family trapped on the fourth floor", "Sector 34 Metro", "fire", "burns", 5, 3, True),
+    ("Scooter skidded on burnt firecracker paper", "Sector 61", "road_accident", "trauma", 3, 1, False),
+    ("Bystander hit in the eye by a falling rocket stick", "Sector 52 Metro", "other", "general", 2, 1, False),
+]
+_FESTIVAL_STATE = {"running": False}
+
+
+def _festival_worker(n: int, shift: int) -> None:
+    rnd = random.Random(2026)
+    try:
+        for k in range(n):
+            text, lm, kind, cat, sev, cas, als = _FESTIVAL[k % len(_FESTIVAL)]
+            lat, lon = _LANDMARKS[lm]
+            info = {"lat": lat + rnd.uniform(-0.004, 0.004), "lon": lon + rnd.uniform(-0.004, 0.004),
+                    "category": cat, "severity": sev, "casualties": cas, "incident_type": kind, "summary": text,
+                    "location_text": lm, "landmark": lm, "blood_group": "unknown", "needs_als": als,
+                    "parser": "festival script"}
+            with _LOCK:
+                if _SHIFT[0] != shift:
+                    return
+                _inbound("festival", "festival call", detail=f"{text} ({lm})")
+                try:
+                    _advance()
+                    _plan_and_dispatch(info, "festival", text)
+                except Exception as e:  # noqa: BLE001 - e.g. no bed left anywhere
+                    _record("python", "python", "festival call", 0.0, False, detail=str(e)[:120])
+            time.sleep(rnd.uniform(0.6, 1.3))
+    finally:
+        if _SHIFT[0] == shift:
+            _FESTIVAL_STATE["running"] = False
+
+
+# ----------------------------------------------------------------------------------------------
+# What the caller's phone and the family's tracking link may see: no call text, no other incidents.
+# ----------------------------------------------------------------------------------------------
+_TRACK_OPENED: set = set()
+
+
+def _leg_minutes_left(inc: dict, now: float) -> float:
+    if inc.get("phase") in ("EN_ROUTE", "ON_SCENE", "TRANSPORTING"):
+        return round(_real_minutes(max(0.0, inc["legEnd"] - now)), 1)
+    return 0.0
+
+
+def _family_view(inc: dict, now: float) -> dict:
+    pub = _public_incident(inc, now, with_routes=inc.get("phase") != "HANDED_OVER")
+    keep = ("id", "phase", "category", "severity", "unitId", "unitLevel", "hospitalName", "hospitalLat",
+            "hospitalLon", "lat", "lon", "unitPos", "routeToScene", "routeToHospital", "etaSceneMin",
+            "etaHospitalMin", "projectedTotalMin", "withinGoldenHour", "actualTotalMin", "elapsedMin",
+            "goldenHourLeftMin", "corridor", "createdAt")
+    out = {k: pub.get(k) for k in keep}
+    out.update(now=now, simSpeed=SIM_SPEED, minutesLeftThisLeg=_leg_minutes_left(inc, now),
+               bedHeld=bool(inc.get("reservation")), hospitalAlerted=bool(inc.get("alert")),
+               queuedAhead=sum(1 for i in _INCIDENTS.values() if i.get("phase") == "QUEUED"
+                               and (-i["severity"], i["createdAt"]) < (-inc["severity"], inc["createdAt"])))
+    return out
 
 
 class GoldenHour:
@@ -645,12 +1067,12 @@ class GoldenHour:
     def report_emergency(caller_message: str) -> str:
         """Handle a new emergency call. Give the caller's words exactly as spoken (English, Hindi or Hinglish).
         Understands the call, picks the fastest ambulance by real road time (108 Dispatch, Java), reserves an
-        ICU bed at the best hospital (Hospital Network, .NET), pre-alerts the emergency department and returns
-        the response plan as JSON."""
+        ICU bed at the best hospital (Hospital Network, .NET), holds the traffic signals on the route green
+        (Traffic system, Node.js), pre-alerts the emergency department and returns the response plan as JSON."""
+        _inbound("agent", "report_emergency", detail=caller_message[:80])
+        info = _understand(caller_message)  # network call to Gemini: outside the lock so the map keeps moving
         with _LOCK:
-            _inbound("agent", "report_emergency", detail=caller_message[:80])
             _advance()
-            info = _understand(caller_message)
             inc = _plan_and_dispatch(info, "agent", caller_message)
             return json.dumps({"incident": inc["id"], "plan": _brief(inc), "understood": {
                 k: info.get(k) for k in ("location_text", "category", "severity", "casualties", "blood_group",
@@ -676,10 +1098,10 @@ class GoldenHour:
         critical patient and spreads patients across hospitals so no single emergency department is
         overwhelmed. location: a Noida place name (e.g. 'Sector 62 Metro'). casualties: number of patients
         (max 8 handled automatically). injury_type: trauma, burns, cardiac, neuro or general."""
+        _inbound("agent", "coordinate_mass_casualty", detail=f"{casualties} x {injury_type} at {location}")
+        name, (lat, lon) = _resolve_location(location)  # may ask Gemini: outside the lock
         with _LOCK:
-            _inbound("agent", "coordinate_mass_casualty", detail=f"{casualties} x {injury_type} at {location}")
             _advance()
-            name, (lat, lon) = _resolve_location(location)
             n = max(1, min(8, int(casualties)))
             cat = injury_type if injury_type in _CATEGORIES else "trauma"
             plans, failures = [], []
@@ -694,19 +1116,24 @@ class GoldenHour:
                 except Exception as e:  # noqa: BLE001
                     failures.append(f"patient {i + 1}: {e}")
             by_hosp: dict = {}
+            waiting = 0
             for inc in _INCIDENTS.values():
                 if inc.get("landmark") == name and inc.get("phase") != "HANDED_OVER":
-                    by_hosp[inc["hospitalName"]] = by_hosp.get(inc["hospitalName"], 0) + 1
-            return json.dumps({"location": name, "patients_dispatched": len(plans), "distribution": by_hosp,
+                    if inc.get("hospitalName"):
+                        by_hosp[inc["hospitalName"]] = by_hosp.get(inc["hospitalName"], 0) + 1
+                    elif inc.get("phase") == "QUEUED":
+                        waiting += 1
+            return json.dumps({"location": name, "patients_dispatched": len(plans) - waiting,
+                               "patients_queued_for_next_free_ambulance": waiting, "distribution": by_hosp,
                                "plans": plans, "unserved": failures})
 
     @staticmethod
     def find_hospitals(location: str, injury_type: str) -> str:
         """Rank hospitals for a patient at a Noida location by road transport time, with free ICU beds and
         trauma level. Read-only, reserves nothing."""
+        _inbound("agent", "find_hospitals", detail=f"{injury_type} near {location}")
+        name, (lat, lon) = _resolve_location(location)  # may ask Gemini: outside the lock
         with _LOCK:
-            _inbound("agent", "find_hospitals", detail=f"{injury_type} near {location}")
-            name, (lat, lon) = _resolve_location(location)
             roads = _roads()
             node = roads.nearest(lat, lon)
             dist, _ = roads.dijkstra(node)
@@ -730,6 +1157,10 @@ class GoldenHour:
             now = time.time()
             active = [i for i in _INCIDENTS.values() if i.get("phase") != "HANDED_OVER"]
             icu = _call("dotnet", "HospitalRegistry.total_icu_free", _hospitals().total_icu_free)
+            try:
+                corridors = json.loads(_call("node", "TrafficSignals.stats_json", _traffic().stats_json))
+            except Exception:  # noqa: BLE001 - traffic system offline
+                corridors = {"status": "traffic system offline"}
             return json.dumps({
                 "active_incidents": [{"id": i["id"], "phase": i["phase"], "summary": i["summary"],
                                       "unit": i["unitId"], "hospital": i["hospitalName"],
@@ -737,7 +1168,8 @@ class GoldenHour:
                                      for i in active],
                 "ambulances_available": sum(1 for u in fleet if u["status"] == "AVAILABLE"),
                 "ambulances_total": len(fleet), "icu_beds_free": icu,
-                "completed_incidents": len(_INCIDENTS) - len(active)})
+                "calls_waiting_for_ambulance": sum(1 for i in active if i.get("phase") == "QUEUED"),
+                "completed_incidents": len(_INCIDENTS) - len(active), "green_corridors": corridors})
 
     @staticmethod
     def get_incident(incident_id: str) -> str:
@@ -765,12 +1197,9 @@ class ControlRoom:
     @staticmethod
     def report_call(caller_message: str) -> str:
         """Control-room screen only: a human call-taker typing a call. AI agents use report_emergency."""
-        with _LOCK:
-            _inbound("browser", "ControlRoom.report_call", detail=caller_message[:80])
-            _advance()
-            info = _understand(caller_message)
-            inc = _plan_and_dispatch(info, "ui", caller_message)
-            return json.dumps(_public_incident(inc, time.time(), with_routes=False))
+        _inbound("browser", "ControlRoom.report_call", detail=caller_message[:80])
+        cid = _start_call(caller_message, "ui", lambda: _understand(caller_message))
+        return json.dumps({"call": cid})
 
     @staticmethod
     def dispatch_at(lat: float, lon: float, injury_type: str, severity: int) -> str:
@@ -806,9 +1235,89 @@ class ControlRoom:
             stats = {k: {"calls": v["calls"], "avgMs": round(v["ms"] / max(1, v["calls"]), 2)}
                      for k, v in _PAIR_STATS.items()}
             return json.dumps({
-                "now": now, "simSpeed": SIM_SPEED, "incidents": [_public_incident(i, now) for i in _INCIDENTS.values()],
+                "now": now, "simSpeed": SIM_SPEED,
+                "incidents": [_public_incident(i, now, with_routes=i.get("phase") != "HANDED_OVER")
+                              for i in _INCIDENTS.values()],
                 "units": fleet, "trace": trace[-120:], "stats": stats, "runtimes": _runtimes(),
-                "parser": _PARSER_STATUS})
+                "parser": _PARSER_STATUS, "calls": _recent_calls(now), "festival": _FESTIVAL_STATE["running"]})
+
+    @staticmethod
+    def report_voice(audio: bytes, mime_type: str, browser_transcript: str, from_phone: bool, lat: float,
+                     lon: float) -> str:
+        """Control-room and caller screens only: a recorded spoken call (audio bytes). Gemini listens to the
+        recording; the browser's live transcript is the fallback. lat/lon is the phone's GPS (0 if unknown).
+        AI agents use report_emergency with the caller's words."""
+        source = "phone" if from_phone else "ui"
+        data = _as_bytes(audio)
+        _inbound("phone" if from_phone else "browser", "ControlRoom.report_voice",
+                 detail=f"{len(data) / 1024:.0f} KB voice call" + (" (base64)" if isinstance(audio, str) else "")
+                 + (" + GPS" if lat and lon else ""))
+        preview = browser_transcript.strip() or "(voice call)"
+        cid = _start_call(preview, source,
+                          lambda: _apply_gps(_understand_voice(data, mime_type, browser_transcript), lat, lon),
+                          voice=True)
+        return json.dumps({"call": cid})
+
+    @staticmethod
+    def report_call_at(caller_message: str, lat: float, lon: float) -> str:
+        """Caller's phone screen only: typed words plus the phone's GPS (0 if unknown). AI agents use
+        report_emergency."""
+        _inbound("phone", "ControlRoom.report_call_at", detail=caller_message[:70] + (" + GPS" if lat and lon else ""))
+        cid = _start_call(caller_message, "phone", lambda: _apply_gps(_understand(caller_message), lat, lon))
+        return json.dumps({"call": cid})
+
+    @staticmethod
+    def call_status(call_id: str) -> str:
+        """Caller's phone screen only: progress of the caller's own call (e.g. CALL-004). AI agents use
+        get_incident."""
+        with _LOCK:
+            _advance()
+            c = _CALLS.get(call_id.strip().upper())
+            if not c:
+                return json.dumps({"error": "Unknown call"})
+            out = {"call": {k: c[k] for k in ("id", "status", "error", "text")}}
+            inc = _INCIDENTS.get(c.get("incident") or "")
+            if inc:  # the caller's phone shows the same live map as the family's link
+                out["incident"] = dict(_family_view(inc, time.time()), trackToken=inc["trackToken"],
+                                       summary=inc["summary"])
+            return json.dumps(out)
+
+    @staticmethod
+    def track(token: str) -> str:
+        """Family tracking page only: live position and hospital for one incident, found by the private token
+        in the tracking link. Shows no call details. AI agents use get_incident."""
+        with _LOCK:
+            token = token.strip()
+            inc = next((i for i in _INCIDENTS.values() if i.get("trackToken") == token), None)
+            if token not in _TRACK_OPENED:
+                _TRACK_OPENED.add(token)
+                _inbound("phone", "ControlRoom.track",
+                         detail=f"family opened the tracking link for {inc['id']}" if inc else "unknown link")
+            if not inc:
+                return json.dumps({"error": "This tracking link is not valid any more."})
+            _advance()
+            return json.dumps(_family_view(inc, time.time()))
+
+    @staticmethod
+    def festival_night(calls: int) -> str:
+        """Control-room screen only: the festival-night button. Plays a scripted rush of emergency calls,
+        more than there are ambulances, to show the queue and hospital load-spreading. AI agents never use
+        this."""
+        n = max(1, min(40, int(calls)))
+        with _LOCK:
+            _inbound("browser", "ControlRoom.festival_night", detail=f"{n} calls")
+            if _FESTIVAL_STATE["running"]:
+                return json.dumps({"started": 0, "message": "Festival night is already running"})
+            _FESTIVAL_STATE["running"] = True
+            shift = _SHIFT[0]
+        threading.Thread(target=_festival_worker, args=(n, shift), daemon=True, name="festival").start()
+        return json.dumps({"started": n})
+
+    @staticmethod
+    def _warm_up() -> str:
+        """Called by the gateway at start-up (--initMethod goldenhour.ControlRoom._warm_up), not by clients."""
+        threading.Thread(target=_warm_start, daemon=True, name="warm-start").start()
+        return "warming up"
 
     @staticmethod
     def new_shift() -> str:
@@ -817,3 +1326,24 @@ class ControlRoom:
         with _LOCK:
             _inbound("browser", "ControlRoom.new_shift")
             return _reset()
+
+
+class HospitalLink:
+    """Called by the District Hospital Network (C#/.NET) through its generated NuGet Graft of this module:
+    a hospital asks 108 to move a patient to a hospital that can treat them."""
+
+    @staticmethod
+    def request_transfer(hospital_id: str, hospital_name: str, lat: float, lon: float, specialty: str,
+                         severity: int, reason: str) -> str:
+        """Hospital system only: book an ALS ambulance to take a patient from hospital_id to the best other
+        hospital with a free bed for specialty. Returns {"call": id} at once; the transfer is planned in the
+        background. AI agents use dispatch_ambulance."""
+        _inbound("dotnet", "HospitalLink.request_transfer", detail=f"{hospital_name}: {specialty} transfer")
+        cat = specialty if specialty in _CATEGORIES else "general"
+        info = {"lat": lat, "lon": lon, "category": cat, "severity": max(1, min(5, int(severity))),
+                "casualties": 1, "incident_type": "transfer", "needs_als": True, "blood_group": "unknown",
+                "summary": (reason.strip() or f"Transfer for {cat} care")[:90], "location_text": hospital_name,
+                "landmark": hospital_name, "transfer_from": hospital_name, "parser": "hospital system"}
+        cid = _start_call(f"{hospital_name} requests a {cat} transfer: {reason}"[:200], "hospital", lambda: info,
+                          exclude_hospital=hospital_id)
+        return json.dumps({"call": cid})

@@ -1,0 +1,8 @@
+{
+  "name": "traffic-signals",
+  "version": "1.1.0",
+  "description": "Noida traffic signal controller (simulated): green corridors for ambulances",
+  "main": "index.js",
+  "license": "MIT",
+  "private": true
+}

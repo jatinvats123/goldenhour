@@ -1,5 +1,6 @@
 # GoldenHour - every system is a plain class in its own language, hosted by Graftcode Gateway.
-# Ports: <ws> for Graft calls, <http> for Vision (/GV) and MCP (/mcp).
+# Ports: <ws> for Graft calls, <http> for Vision (/GV) and MCP (/mcp). All bound to this laptop only
+# (127.0.0.1), so nobody else on a shared Wi-Fi can reach them.
 name: goldenhour
 
 services:
@@ -9,7 +10,7 @@ services:
       dockerfile: services/dispatch-java/Dockerfile
     image: goldenhour/dispatch-java
     env_file: .env
-    ports: ["7101:80", "7102:81"]
+    ports: ["127.0.0.1:7101:80", "127.0.0.1:7102:81"]
 
   hospital:            # District Hospital Network - C# / .NET 8
     build:
@@ -17,7 +18,17 @@ services:
       dockerfile: services/hospital-dotnet/Dockerfile
     image: goldenhour/hospital-dotnet
     env_file: .env
-    ports: ["7201:80", "7202:81"]
+    environment:
+      COMMAND_HOST: ws://command:80/ws   # transfer requests go to the command engine through its NuGet Graft
+    ports: ["127.0.0.1:7201:80", "127.0.0.1:7202:81"]
+
+  traffic:             # Traffic signal controller - Node.js 22 (green corridors)
+    build:
+      context: .
+      dockerfile: services/traffic-node/Dockerfile
+    image: goldenhour/traffic-node
+    env_file: .env
+    ports: ["127.0.0.1:7401:80", "127.0.0.1:7402:81"]
 
   command:             # GoldenHour Command Engine - Python 3.12 (Gemini, routing, triage)
     build:
@@ -28,5 +39,30 @@ services:
     environment:
       DISPATCH_HOST: ws://dispatch:80/ws
       HOSPITAL_HOST: ws://hospital:80/ws
-    ports: ["7301:80", "7302:81"]
-    depends_on: [dispatch, hospital]
+      TRAFFIC_HOST: ws://traffic:80/ws
+    ports: ["127.0.0.1:7301:80", "127.0.0.1:7302:81"]
+    depends_on: [dispatch, hospital, traffic]
+
+  # ---- Judges' phones (optional): docker compose --profile tunnel up -d -------------------------------
+  # Build the web app first (npm --prefix web run build). "web" serves that build and forwards one
+  # WebSocket, /gw/command, to the command engine; cloudflared gives it a public https link (no account).
+  web:
+    image: node:22-bookworm-slim
+    profiles: ["tunnel"]
+    working_dir: /app
+    command: ["node", "serve.mjs"]
+    environment:
+      DIST: /app/dist
+      PORT: "8080"
+      COMMAND_WS: ws://command:80/ws
+    volumes:
+      - ./web/serve.mjs:/app/serve.mjs:ro
+      - ./web/dist:/app/dist:ro
+    depends_on: [command]
+
+  tunnel:
+    image: cloudflare/cloudflared:2026.12.0
+    profiles: ["tunnel"]
+    command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:7900", "--url", "http://web:8080"]
+    ports: ["127.0.0.1:7900:7900"]   # /quicktunnel tells the control room the public link
+    depends_on: [web]

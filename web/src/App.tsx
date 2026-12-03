@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import MapView from "./MapView";
-import { command, hospitals as hospitalApi, onBrowserCall } from "./graft";
-import type { Hospital, Incident, Snapshot, TraceEntry } from "./types";
+import { command, hospitals as hospitalApi, onBrowserCall, traffic } from "./graft";
+import { startRecording, type Recorder } from "./recorder";
+import type { Hospital, Incident, Signal, Snapshot, TraceEntry, TrafficStats } from "./types";
 
 const SAMPLES: { label: string; text: string }[] = [
   { label: "Bus crash · Hinglish", text: "Bhaiya jaldi aao! Sector 62 metro ke paas bus palat gayi hai, 6 log ghayal hain, ek aadmi behosh hai aur sar se bahut khoon beh raha hai." },
@@ -12,17 +13,38 @@ const SAMPLES: { label: string; text: string }[] = [
 
 const RUNTIME: Record<string, { label: string; cls: string }> = {
   browser: { label: "Browser · TS", cls: "rt-ts" },
+  phone: { label: "Phone · TS", cls: "rt-phone" },
   python: { label: "Python", cls: "rt-py" },
   java: { label: "Java", cls: "rt-java" },
   dotnet: { label: ".NET", cls: "rt-net" },
   gemini: { label: "Gemini", cls: "rt-gem" },
+  node: { label: "Node.js", cls: "rt-node" },
   agent: { label: "AI agent · MCP", cls: "rt-agent" },
+  festival: { label: "Festival calls", cls: "rt-fest" },
 };
 
+// Each gateway's Graftcode Vision page (its http port, see docker-compose.yml).
+const VISION_PORT = { java: 7102, dotnet: 7202, python: 7302, node: 7402 } as const;
+
 const PHASE_LABEL: Record<string, string> = {
-  EN_ROUTE: "Ambulance en route", ON_SCENE: "Stabilising on scene", TRANSPORTING: "Transporting to hospital",
-  HANDED_OVER: "Handed over", PLANNING: "Planning",
+  QUEUED: "Waiting for a free ambulance", EN_ROUTE: "Ambulance en route", ON_SCENE: "Stabilising on scene",
+  TRANSPORTING: "Transporting to hospital", HANDED_OVER: "Handed over", PLANNING: "Planning",
+  FAILED: "Could not be dispatched",
 };
+
+const TRANSFER_REASON: Record<string, string> = {
+  neuro: "Head injury, needs a neurosurgeon", burns: "Burns over 30% of the body, needs a burns unit",
+  cardiac: "Heart attack, needs a cath lab", trauma: "Multiple fractures, needs a trauma surgeon",
+  pediatric: "Very sick child, needs a paediatric ICU", obstetric: "Complicated labour, needs an obstetrics team",
+};
+
+const SPEECH_LANGS = [{ code: "hi-IN", label: "हिन्दी" }, { code: "en-IN", label: "English" }];
+const MAX_RECORDING_S = 30;
+
+/** "Java 21.0.13.1 (Microsoft)" -> "21.0.13.1"; a runtime that did not answer shows as offline. */
+function version(info?: string) {
+  return info?.match(/\d+(\.\d+)+/)?.[0] ?? "offline";
+}
 
 function Badge({ rt }: { rt: string }) {
   const r = RUNTIME[rt] ?? { label: rt, cls: "" };
@@ -32,7 +54,7 @@ function Badge({ rt }: { rt: string }) {
 function Clock({ inc }: { inc: Incident }) {
   const total = 60;
   const used = Math.min(total, inc.elapsedMin);
-  const proj = Math.min(total, inc.projectedTotalMin);
+  const proj = Math.min(total, inc.projectedTotalMin ?? inc.elapsedMin);
   const R = 26, C = 2 * Math.PI * R;
   const done = inc.phase === "HANDED_OVER";
   return (
@@ -47,7 +69,23 @@ function Clock({ inc }: { inc: Incident }) {
   );
 }
 
-function IncidentCard({ inc, focused, onFocus }: { inc: Incident; focused: boolean; onFocus: () => void }) {
+function SourceTags({ inc }: { inc: Incident }) {
+  return (
+    <>
+      {inc.source === "agent" && <span className="rt rt-agent">via AI agent</span>}
+      {inc.source === "phone" && <span className="rt rt-phone">caller's phone{inc.gps ? " · GPS" : ""}</span>}
+      {inc.source === "festival" && <span className="rt rt-fest">festival night</span>}
+      {inc.source === "hospital" && <span className="rt rt-net">hospital transfer</span>}
+      {inc.voice && <span className="rt rt-gem">voice</span>}
+    </>
+  );
+}
+
+function IncidentCard({ inc, focused, onFocus, now, simSpeed, fleet, queuePos }: {
+  inc: Incident; focused: boolean; onFocus: () => void; now: number; simSpeed: number; fleet: number; queuePos: number;
+}) {
+  const waiting = inc.phase === "QUEUED";
+  const failed = inc.phase === "FAILED";
   return (
     <div className={`card inc-card ${inc.phase.toLowerCase()}${focused ? " focused" : ""}`} onClick={onFocus}>
       <div className="inc-head">
@@ -56,21 +94,41 @@ function IncidentCard({ inc, focused, onFocus }: { inc: Incident; focused: boole
           <div className="inc-title">
             <span className="inc-id">{inc.id}</span>
             <span className={`sev sev${inc.severity}`}>SEV {inc.severity}</span>
-            {inc.source === "agent" && <span className="rt rt-agent">via AI agent</span>}
+            <SourceTags inc={inc} />
           </div>
           <div className="inc-sum">{inc.summary || inc.category}</div>
-          <div className="inc-loc">{inc.landmark || inc.locationText}</div>
+          <div className="inc-loc">{inc.transferFrom ? `Transfer from ${inc.transferFrom}` : inc.landmark || inc.locationText}</div>
           <div className={`phase ph-${inc.phase.toLowerCase()}`}>{PHASE_LABEL[inc.phase] ?? inc.phase}</div>
         </div>
       </div>
-      <div className="inc-route">
-        <div><span className="k">Ambulance</span><b>{inc.unitId}</b> <em>{inc.unitLevel}</em> · ETA {inc.etaSceneMin.toFixed(0)}′</div>
-        <div><span className="k">Hospital</span><b>{inc.hospitalName}</b> · {inc.etaHospitalMin.toFixed(0)}′ drive</div>
-        <div><span className="k">At hospital</span><b className={inc.withinGoldenHour ? "ok" : "bad"}>{inc.projectedTotalMin.toFixed(0)} min</b> after call {inc.withinGoldenHour ? "· inside golden hour" : "· OUTSIDE golden hour"}</div>
-      </div>
+      {waiting && (
+        <div className="inc-route">
+          <div className="queued-note">
+            {queuePos === 1 ? "Next in line" : `#${queuePos} in line`} · waiting {Math.max(0, Math.round(((now - (inc.queuedAt ?? now)) * simSpeed) / 60))} min.
+            All {fleet} ambulances are out; the most severe call gets the next free unit.
+          </div>
+        </div>
+      )}
+      {failed && <div className="inc-route"><div className="bad">{inc.steps[inc.steps.length - 1]?.detail}</div></div>}
+      {!waiting && !failed && inc.unitId && (
+        <div className="inc-route">
+          <div><span className="k">Ambulance</span><b>{inc.unitId}</b> <em>{inc.unitLevel}</em> · ETA {inc.etaSceneMin.toFixed(0)}′</div>
+          <div><span className="k">Hospital</span><b>{inc.hospitalName}</b> · {inc.etaHospitalMin.toFixed(0)}′ drive</div>
+          {inc.corridor && inc.corridor.signals > 0 && (
+            <div title={`Simulated: ${inc.corridor.note}`}><span className="k">Corridor</span><b className="green">{inc.corridor.signals} signals green</b> · {inc.corridor.savedMin.toFixed(1)} min saved</div>
+          )}
+          <div><span className="k">At hospital</span><b className={inc.withinGoldenHour ? "ok" : "bad"}>{inc.projectedTotalMin.toFixed(0)} min</b> after call {inc.withinGoldenHour ? "· inside golden hour" : "· OUTSIDE golden hour"}</div>
+          <div className="card-links">
+            <a href={`/track/${inc.trackToken}`} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Family tracking link ↗</a>
+          </div>
+        </div>
+      )}
       {focused && (
         <ol className="steps">
-          <li><Badge rt="gemini" /> Understood call <i>({inc.parser})</i>: {inc.category}, {inc.casualties} casualt{inc.casualties === 1 ? "y" : "ies"}, blood {inc.bloodGroup}</li>
+          {inc.source !== "festival" && inc.source !== "hospital" && (
+            <li><Badge rt="gemini" /> Understood {inc.voice ? "spoken call" : "call"} <i>({inc.parser})</i>: {inc.category}, {inc.casualties} casualt{inc.casualties === 1 ? "y" : "ies"}, blood {inc.bloodGroup}
+              {inc.callText && <div className="detail">“{inc.callText.slice(0, 220)}”</div>}</li>
+          )}
           {inc.steps.map((s, k) => (
             <li key={k}><Badge rt={s.runtime} /> {s.label} <span className="ms">{s.ms.toFixed(0)} ms</span><div className="detail">{s.detail}</div></li>
           ))}
@@ -81,7 +139,11 @@ function IncidentCard({ inc, focused, onFocus }: { inc: Incident; focused: boole
   );
 }
 
-function HospitalBoard({ list, onIcu }: { list: Hospital[]; onIcu: (id: string, d: number) => void }) {
+function HospitalBoard({ list, onIcu, onTransfer }: {
+  list: Hospital[]; onIcu: (id: string, d: number) => void; onTransfer: (id: string, specialty: string) => void;
+}) {
+  const [open, setOpen] = useState<string | null>(null);
+  const [spec, setSpec] = useState("neuro");
   return (
     <div className="board">
       {list.map((h) => (
@@ -97,9 +159,25 @@ function HospitalBoard({ list, onIcu }: { list: Hospital[]; onIcu: (id: string, 
               <button onClick={() => onIcu(h.id, +1)} title="Bed freed (hospital staff update)">+</button>
             </div>
           </div>
+          <div className="hosp-actions">
+            <span className="ed">{h.generalFree} emergency beds</span>
+            <button className="link" onClick={() => setOpen(open === h.id ? null : h.id)}>Transfer a patient out ↗</button>
+          </div>
+          {open === h.id && (
+            <div className="transfer-form">
+              <select value={spec} onChange={(e) => setSpec(e.target.value)}>
+                {Object.keys(TRANSFER_REASON).filter((s) => s !== "trauma" || !h.specialties.includes("trauma")).map((s) =>
+                  <option key={s} value={s}>{TRANSFER_REASON[s]}</option>)}
+              </select>
+              <button onClick={() => { onTransfer(h.id, spec); setOpen(null); }}>Book ALS transfer</button>
+            </div>
+          )}
+          {(h.transfers ?? []).slice(0, 1).map((t) => (
+            <div className="transfer-out" key={t.callId}>↗ {t.callId}: {t.specialty} transfer booked by this hospital's system (.NET → Python)</div>
+          ))}
           {h.inbound.filter((r) => r.status !== "ADMITTED").slice(0, 2).map((r) => (
             <div className="inbound" key={r.id}>
-              <span className="pulse" /> <b>{r.incidentId}</b> inbound · ETA {r.eta}′ · {r.summary}{r.blood ? ` · ${r.blood}` : ""}
+              <span className="pulse" /> <b>{r.incidentId}</b> inbound · ETA {r.eta}′ · {r.kind === "ED" ? "ED bed" : "ICU"} · {r.summary}{r.blood ? ` · ${r.blood}` : ""}
             </div>
           ))}
         </div>
@@ -112,22 +190,24 @@ function TracePanel({ trace, stats, showPolls, setShowPolls }: {
   trace: TraceEntry[]; stats: Snapshot["stats"]; showPolls: boolean; setShowPolls: (v: boolean) => void;
 }) {
   const rows = trace.filter((t) => showPolls || t.kind === "action").slice(-40).reverse();
-  const pairs = Object.entries(stats).filter(([k]) => !k.startsWith("agent") && !k.startsWith("browser->"));
+  const pairs = Object.entries(stats).filter(([k]) => !k.startsWith("agent") && !k.startsWith("browser->")
+    && !k.startsWith("festival") && !k.endsWith("->python"));
+  const inbound = Object.entries(stats).filter(([k]) => k === "dotnet->python" || k === "phone->python");
   return (
     <div className="trace">
       <div className="trace-head">
         <div className="panel-title">Live Graftcode calls <span className="sub">every arrow below crosses a language boundary · no REST, no DTOs, no API clients</span></div>
         <div className="pairs">
-          {pairs.map(([k, v]) => {
+          {[...pairs, ...inbound].map(([k, v]) => {
             const [a, b] = k.split("->");
-            return <span key={k} className="pair"><Badge rt={a} />→<Badge rt={b} /> <b>{v.calls}</b> calls · {v.avgMs.toFixed(1)} ms avg</span>;
+            return <span key={k} className="pair"><Badge rt={a} />→<Badge rt={b} /> <b>{v.calls}</b> calls{v.avgMs > 0 ? ` · ${v.avgMs.toFixed(1)} ms avg` : ""}</span>;
           })}
           <label className="toggle"><input type="checkbox" checked={showPolls} onChange={(e) => setShowPolls(e.target.checked)} /> show polling + GPS</label>
         </div>
       </div>
       <div className="trace-rows">
         {rows.map((t) => (
-          <div className={`trow${t.ok ? "" : " fail"}${t.from === "agent" ? " agent" : ""}`} key={String(t.id)}>
+          <div className={`trow${t.ok ? "" : " fail"}${t.from === "agent" ? " agent" : ""}${t.from === "phone" ? " phone" : ""}`} key={String(t.id)}>
             <span className="tt">{new Date(t.t * 1000).toLocaleTimeString([], { hour12: false })}</span>
             <Badge rt={t.from} /><span className="arrow">→</span><Badge rt={t.to} />
             <span className="tm">{t.method}</span>
@@ -135,6 +215,35 @@ function TracePanel({ trace, stats, showPolls, setShowPolls }: {
             <span className="tms">{t.ms > 0 ? `${t.ms.toFixed(1)} ms` : ""}</span>
           </div>
         ))}
+      </div>
+    </div>
+  );
+}
+
+/** The public link judges open on their phones (cloudflared quick tunnel, see docker-compose.yml). */
+function PhonesPanel({ onClose }: { onClose: () => void }) {
+  const [host, setHost] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    // Asks the local cloudflared for its random public name (through the dev server's /tunnel-info proxy).
+    fetch("/tunnel-info").then((r) => r.json()).then((j) => setHost(j.hostname || null)).catch(() => setFailed(true));
+  }, []);
+  const url = host ? `https://${host}/report` : "";
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="phones" onClick={(e) => e.stopPropagation()}>
+        <button className="close" onClick={onClose} aria-label="Close">×</button>
+        <div className="phones-title">Report an emergency from your phone</div>
+        {url ? <>
+          <div className="phones-url">{url.replace("https://", "")}</div>
+          <ol className="phones-steps">
+            <li>Open the link and allow location and the microphone</li>
+            <li>Tap and speak, in Hindi or English (or type)</li>
+            <li>Watch your ambulance come, here and on your phone</li>
+          </ol>
+        </> : !failed && <div className="hint">Asking cloudflared for the public link…</div>}
+        {failed && <div className="error">The tunnel is not running. Build the app and start it:<br />
+          <code>npm --prefix web run build</code><br /><code>docker compose --profile tunnel up -d</code></div>}
       </div>
     </div>
   );
@@ -150,11 +259,21 @@ export default function App() {
   const [focusId, setFocusId] = useState<string | null>(null);
   const [showPolls, setShowPolls] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [phones, setPhones] = useState(false);
   const lastTrace = useRef(0);
 
   const pushTrace = useCallback((entries: TraceEntry[]) => {
     if (!entries.length) return;
-    setTrace((prev) => [...prev, ...entries].slice(-300));
+    // Polls and GPS arrive several times a second: cap them separately so real actions stay on screen.
+    setTrace((prev) => {
+      const all = [...prev, ...entries];
+      const out: TraceEntry[] = [];
+      let actions = 0, polls = 0;
+      for (let k = all.length - 1; k >= 0; k--) {
+        if (all[k].kind === "action" ? ++actions <= 200 : ++polls <= 120) out.push(all[k]);
+      }
+      return out.reverse();
+    });
   }, []);
 
   useEffect(() => onBrowserCall((e) => pushTrace([e])), [pushTrace]);
@@ -179,30 +298,109 @@ export default function App() {
     return () => { alive = false; };
   }, [pushTrace]);
 
+  const refreshBoard = useCallback(async () => {
+    try { setBoard(JSON.parse(await hospitalApi.board())); } catch { /* hospital system offline */ }
+  }, []);
   useEffect(() => {
     let alive = true;
     const tick = async () => {
-      try {
-        const b: Hospital[] = JSON.parse(await hospitalApi.board());
-        if (alive) setBoard(b);
-      } catch { /* hospital system offline */ }
+      await refreshBoard();
       if (alive) setTimeout(tick, 1500);
     };
     tick();
     return () => { alive = false; };
+  }, [refreshBoard]);
+
+  // Traffic system (Node.js): every signal once, then the corridor signals and totals on a fast poll.
+  const [signals, setSignals] = useState<Signal[]>([]);
+  const [activeSignals, setActiveSignals] = useState<Signal[]>([]);
+  const [greenStats, setGreenStats] = useState<TrafficStats | null>(null);
+  useEffect(() => {
+    let alive = true;
+    let n = 0;
+    let haveAll = false;
+    const tick = async () => {
+      try {
+        if (!haveAll) {
+          setSignals(JSON.parse(await traffic.all()));
+          haveAll = true;
+        }
+        const act: Signal[] = JSON.parse(await traffic.active());
+        if (alive) setActiveSignals(act);
+        if (n++ % 4 === 0) {
+          const st: TrafficStats = JSON.parse(await traffic.stats());
+          if (alive) setGreenStats(st);
+        }
+      } catch { /* traffic system offline: the map simply shows no corridors */ }
+      if (alive) setTimeout(tick, 700);
+    };
+    tick();
+    return () => { alive = false; };
   }, []);
+
+  // The engine answers at once with a call id and dispatches in the background; once that call has an
+  // incident, the map flies to it.
+  const [awaitCall, setAwaitCall] = useState<string | null>(null);
+  useEffect(() => {
+    if (!awaitCall || !snap) return;
+    const c = snap.calls?.find((x) => x.id === awaitCall);
+    if (c?.incident) { setFocusId(c.incident); setAwaitCall(null); }
+    else if (c?.status === "failed") { setError(c.error); setAwaitCall(null); }
+  }, [snap, awaitCall]);
 
   const submit = async () => {
     if (!text.trim()) return;
     setBusy(true);
     setError("");
     try {
-      const inc = JSON.parse(await command.report(text));
-      setFocusId(inc.id);
+      const r = JSON.parse(await command.report(text));
+      setAwaitCall(r.call);
     } catch (e) {
       setError(String((e as Error)?.message ?? e).slice(0, 200));
     } finally {
       setBusy(false);
+    }
+  };
+
+  // Spoken call: the browser shows a live transcript while recording; the WAV goes to Python, where Gemini
+  // listens to the recording itself.
+  const [recorder, setRecorder] = useState<Recorder | null>(null);
+  const [recSecs, setRecSecs] = useState(0);
+  const [level, setLevel] = useState(0);
+  const [lang, setLang] = useState("hi-IN");
+  const recTimer = useRef<number>();
+  const stopVoice = useCallback(async (r: Recorder) => {
+    window.clearInterval(recTimer.current);
+    setRecorder(null);
+    setBusy(true);
+    try {
+      const out = await r.stop();
+      if (out.transcript) setText(out.transcript);
+      const res = JSON.parse(await command.reportVoice(out.wav, out.transcript));
+      setAwaitCall(res.call);
+    } catch (e) {
+      setError(String((e as Error)?.message ?? e).slice(0, 200));
+    } finally {
+      setBusy(false);
+      setRecSecs(0);
+      setLevel(0);
+    }
+  }, []);
+  const startVoice = async () => {
+    setError("");
+    try {
+      setText("");
+      const r = await startRecording(lang, (t) => setText(t));
+      setRecorder(r);
+      const t0 = Date.now();
+      recTimer.current = window.setInterval(() => {
+        const secs = (Date.now() - t0) / 1000;
+        setRecSecs(secs);
+        setLevel(r.level());
+        if (secs >= MAX_RECORDING_S) stopVoice(r);
+      }, 100);
+    } catch (e) {
+      setError(`Microphone not available: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
     }
   };
 
@@ -217,16 +415,44 @@ export default function App() {
 
   const onIcu = async (id: string, d: number) => {
     await hospitalApi.updateIcu(id, d);
-    setBoard(JSON.parse(await hospitalApi.board()));
+    refreshBoard();
+  };
+
+  const onTransfer = async (id: string, specialty: string) => {
+    setError("");
+    try {
+      const r = JSON.parse(await hospitalApi.requestTransfer(id, specialty, 4, TRANSFER_REASON[specialty]));
+      setAwaitCall(r.call);
+      refreshBoard();
+    } catch (e) {
+      setError(String((e as Error)?.message ?? e).slice(0, 200));
+    }
+  };
+
+  const newShift = async () => {
+    setFocusId(null);
+    setAwaitCall(null);
+    setError("");
+    try { await command.reset(); } catch { /* the header shows OFFLINE */ }
+    setTrace([]);
+    lastTrace.current = 0;
   };
 
   const incidents = snap?.incidents ?? [];
+  // The queue in the order the engine serves it: most severe first, then the earliest call.
+  const queue = useMemo(() => incidents.filter((i) => i.phase === "QUEUED")
+    .sort((a, b) => b.severity - a.severity || a.createdAt - b.createdAt).map((i) => i.id), [incidents]);
   const sorted = useMemo(() => [...incidents].sort((a, b) =>
-    Number(a.phase === "HANDED_OVER") - Number(b.phase === "HANDED_OVER") || b.createdAt - a.createdAt), [incidents]);
+    Number(a.phase === "HANDED_OVER") - Number(b.phase === "HANDED_OVER")
+    || Number(b.phase === "QUEUED") - Number(a.phase === "QUEUED")
+    || (a.phase === "QUEUED" && b.phase === "QUEUED" ? queue.indexOf(a.id) - queue.indexOf(b.id) : b.createdAt - a.createdAt)),
+  [incidents, queue]);
   const agentActive = trace.some((t) => t.from === "agent" && Date.now() / 1000 - t.t < 12);
   const freeUnits = snap?.units.filter((u) => u.status === "AVAILABLE").length ?? 0;
   const icuFree = board.reduce((s, h) => s + h.icuFree, 0);
   const active = incidents.filter((i) => i.phase !== "HANDED_OVER").length;
+  const waiting = incidents.filter((i) => i.phase === "QUEUED").length;
+  const pendingCalls = (snap?.calls ?? []).filter((c) => c.status !== "dispatched");
 
   return (
     <div className="app">
@@ -240,15 +466,22 @@ export default function App() {
         </div>
         <div className="kpis">
           <div><b>{active}</b><span>active incidents</span></div>
-          <div><b>{freeUnits}/{snap?.units.length ?? 0}</b><span>ambulances free</span></div>
+          <div className={waiting ? "kpi-wait" : ""}><b>{freeUnits}/{snap?.units.length ?? 0}</b><span>{waiting ? `${waiting} calls waiting` : "ambulances free"}</span></div>
           <div><b>{icuFree}</b><span>ICU beds free</span></div>
+          <div className="kpi-green" title={greenStats ? `Simulated: ${greenStats.signalsPreempted} signals held green; assumes ${greenStats.assumptions}` : "Traffic system offline"}>
+            <b>{greenStats ? greenStats.minutesSaved.toFixed(1) : "–"}</b><span>min saved · green corridors</span>
+          </div>
         </div>
+        <button className="phones-btn" onClick={() => setPhones(true)} title="Public link for judges' phones">Judges' phones</button>
         <div className="runtimes">
           <span className={`conn ${connected ? "on" : "off"}`}>{connected ? "LIVE" : "OFFLINE"}</span>
           {snap && <>
-            <Badge rt="java" /><small>{snap.runtimes.java.split(" (")[0]}</small>
-            <Badge rt="dotnet" /><small>{snap.runtimes.dotnet.split(" on ")[0]}</small>
-            <Badge rt="python" /><small>{snap.runtimes.python}</small>
+            {(["java", "dotnet", "python", "node"] as const).map((rt) => (
+              <a key={rt} className="vision" href={`http://localhost:${VISION_PORT[rt]}/GV`} target="_blank" rel="noreferrer"
+                title={`Graftcode Vision: the ${RUNTIME[rt].label} system's live API, as other languages see it`}>
+                <Badge rt={rt} /><small>{version(snap.runtimes[rt])}</small>
+              </a>
+            ))}
             <Badge rt="browser" />
           </>}
         </div>
@@ -256,6 +489,7 @@ export default function App() {
           <div><b>0</b> REST endpoints</div><div><b>0</b> DTO classes</div><div><b>0</b> API clients</div><div><b>0</b> MCP schemas</div>
         </div>
       </header>
+      {phones && <PhonesPanel onClose={() => setPhones(false)} />}
 
       <div className={`agent-banner${agentActive ? " show" : ""}`}>
         {agentActive && <><span className="pulse" /> An AI agent is operating the command system through MCP: same Python methods, zero glue code</>}
@@ -263,33 +497,63 @@ export default function App() {
 
       <main>
         <aside className="left">
-          <div className="panel-title">Emergency call <span className="sub">caller's words, any language</span></div>
-          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={5} placeholder="Type or paste what the caller said…" />
+          <div className="panel-title">Emergency call <span className="sub">type it, or speak it in Hindi or English</span></div>
+          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={5} readOnly={!!recorder}
+            className={recorder ? "listening" : ""} placeholder={recorder ? "Listening…" : "Type or paste what the caller said…"} />
           <div className="samples">
-            {SAMPLES.map((s) => <button key={s.label} onClick={() => setText(s.text)}>{s.label}</button>)}
+            {SAMPLES.map((s) => <button key={s.label} disabled={!!recorder} onClick={() => setText(s.text)}>{s.label}</button>)}
           </div>
           <div className="actions">
-            <button className="primary" disabled={busy} onClick={submit}>{busy ? "Coordinating…" : "Dispatch"}</button>
-            <button className="ghost" onClick={() => { command.reset(); setTrace([]); lastTrace.current = 0; setFocusId(null); }}>New shift</button>
+            <button className="primary" disabled={busy || !!recorder} onClick={submit}>{busy ? "Coordinating…" : "Dispatch"}</button>
+            <button className={`mic${recorder ? " on" : ""}`} disabled={busy && !recorder}
+              onClick={() => (recorder ? stopVoice(recorder) : startVoice())}
+              title="Record the caller's voice; Gemini listens to the recording">
+              {recorder ? <>■ Send · {recSecs.toFixed(0)}s</> : <>● Speak</>}
+            </button>
+            <button className="ghost" onClick={newShift}>New shift</button>
+          </div>
+          <div className="voice-row">
+            {recorder
+              ? <><span className="rec-dot" /> Recording <span className="meter"><i style={{ width: `${Math.min(100, level * 160)}%` }} /></span></>
+              : <>Live transcript in {SPEECH_LANGS.map((l) => (
+                <button key={l.code} className={lang === l.code ? "on" : ""} onClick={() => setLang(l.code)}>{l.label}</button>))}</>}
+            <button className="festival" disabled={!!snap?.festival} onClick={() => command.festival(20)}
+              title="A scripted Diwali-night rush: 20 calls in about 20 seconds, more than there are ambulances">
+              {snap?.festival ? "Festival rush running…" : "Festival night ✦ 20 calls"}
+            </button>
           </div>
           {error && <div className="error">{error}</div>}
           {snap?.parser?.last === "rules" && <div className="hint">Call understanding: offline keyword rules{snap.parser.error ? ` (${snap.parser.error.slice(0, 60)})` : ""}</div>}
           <div className="panel-title">Incidents <span className="sub">click a card for the cross-system timeline</span></div>
           <div className="incidents">
-            {sorted.length === 0 && <div className="empty">No incidents. Submit a call, click the map, or ask an AI agent.</div>}
-            {sorted.map((i) => <IncidentCard key={i.id} inc={i} focused={focusId === i.id} onFocus={() => setFocusId(i.id)} />)}
+            {pendingCalls.map((c) => (
+              <div key={c.id} className={`call-card ${c.status}`}>
+                {c.status === "understanding"
+                  ? <><span className="spinner" /><b>{c.id}</b> {c.source === "hospital" ? "Planning the hospital's transfer…"
+                    : c.voice ? "Gemini is listening to the call…" : "Gemini is reading the call…"} <i>{Math.max(0, Math.round((snap!.now - c.startedAt)))} s</i></>
+                  : <><b>{c.id}</b> could not be dispatched: {c.error}</>}
+                <div className="call-text">“{c.text}”</div>
+              </div>
+            ))}
+            {sorted.length === 0 && pendingCalls.length === 0 &&
+              <div className="empty">No incidents. Type or speak a call, click the map, or ask an AI agent.</div>}
+            {sorted.map((i) => <IncidentCard key={i.id} inc={i} now={snap?.now ?? 0} simSpeed={snap?.simSpeed ?? 20}
+              fleet={snap?.units.length ?? 0} queuePos={queue.indexOf(i.id) + 1}
+              focused={focusId === i.id} onFocus={() => setFocusId(i.id)} />)}
           </div>
         </aside>
         <section className="center">
-          <MapView units={snap?.units ?? []} incidents={incidents} hospitals={board} focusId={focusId} onMapDispatch={mapDispatch} />
+          <MapView units={snap?.units ?? []} incidents={incidents} hospitals={board} focusId={focusId}
+            signals={signals} activeSignals={activeSignals} onMapDispatch={mapDispatch} />
           <div className="legend">
             <span><i className="lg av" />free</span><span><i className="lg er" />to scene</span><span><i className="lg os" />on scene</span>
-            <span><i className="lg tr" />to hospital</span><span className="simspeed">sim speed {snap?.simSpeed ?? 20}×</span>
+            <span><i className="lg tr" />to hospital</span><span><i className="lg sg" />signal held green</span>
+            <span className="simspeed">sim speed {snap?.simSpeed ?? 20}×</span>
           </div>
         </section>
         <aside className="right">
           <div className="panel-title">Hospital bed board <span className="sub">browser → .NET directly</span></div>
-          <HospitalBoard list={board} onIcu={onIcu} />
+          <HospitalBoard list={board} onIcu={onIcu} onTransfer={onTransfer} />
         </aside>
       </main>
       <TracePanel trace={trace} stats={snap?.stats ?? {}} showPolls={showPolls} setShowPolls={setShowPolls} />

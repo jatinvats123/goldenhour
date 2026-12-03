@@ -1,25 +1,35 @@
 using System.Text.Json;
+using GoldenHourEngine = graft.pypi.goldenhour;
+using GoldenHourGraft = graft.pypi.goldenhour_command;
 
 namespace HospitalNetwork;
 
 /// <summary>
-/// District Hospital Network: live ICU beds, blood banks and incoming-patient alerts.
+/// District Hospital Network: live ICU and emergency beds, blood banks, incoming-patient alerts and transfers.
 /// A plain C# class. Graftcode Gateway hosts it; callers in any language use a typed Graft,
 /// and AI agents get its public static methods as MCP tools. No controllers, no DTO mapping.
+/// It also calls out: a transfer request goes to the GoldenHour command engine (Python) through the
+/// engine's generated NuGet Graft, like calling a local library.
 /// </summary>
 public class HospitalRegistry
 {
     private static readonly object Gate = new();
     private static readonly Dictionary<string, HospitalState> Hospitals = new();
     private static readonly Dictionary<string, ReservationState> Reservations = new();
+    private static readonly List<TransferState> Transfers = new();
     private static int _seq;
 
-    static HospitalRegistry() => Seed();
+    static HospitalRegistry()
+    {
+        GoldenHourGraft.GraftConfig.Host = Environment.GetEnvironmentVariable("COMMAND_HOST") ?? "ws://localhost:7301/ws";
+        Seed();
+    }
 
     private static void Seed()
     {
         Hospitals.Clear();
         Reservations.Clear();
+        Transfers.Clear();
         _seq = 0;
         AddHospital("HSP-YTC", "Yamuna Trauma Centre", "Sector 62", 28.6205, 77.3625, 1, 4, 14,
             new[] { "trauma", "neuro", "general" }, new[] { 6, 2, 8, 1, 10, 3, 3, 1 });
@@ -80,22 +90,29 @@ public class HospitalRegistry
         }
     }
 
-    /// <summary>Holds an ICU bed for an incoming patient. Returns the reservation id.</summary>
-    public static string ReserveBed(string hospitalId, string incidentId, string specialty, string patientSummary)
+    /// <summary>
+    /// Holds a bed for an incoming patient: an ICU bed if needsIcu (else an emergency-department bed, or the
+    /// last ICU bed when the ED is full). Returns the reservation id, ICU-0001 or ED-0002.
+    /// </summary>
+    public static string ReserveBed(string hospitalId, string incidentId, string specialty, string patientSummary,
+        bool needsIcu)
     {
         lock (Gate)
         {
             if (!Hospitals.TryGetValue(hospitalId, out var h))
                 throw new ArgumentException($"Unknown hospital {hospitalId}");
-            if (h.IcuFree <= 0)
-                throw new InvalidOperationException($"{h.Name} has no free ICU bed");
-            h.IcuFree--;
+            string kind;
+            if (needsIcu && h.IcuFree > 0) { h.IcuFree--; kind = "ICU"; }
+            else if (needsIcu) throw new InvalidOperationException($"{h.Name} has no free ICU bed");
+            else if (h.GeneralFree > 0) { h.GeneralFree--; kind = "ED"; }
+            else if (h.IcuFree > 0) { h.IcuFree--; kind = "ICU"; }
+            else throw new InvalidOperationException($"{h.Name} has no free bed");
             _seq++;
-            var id = $"RSV-{_seq:0000}";
+            var id = $"{kind}-{_seq:0000}";
             Reservations[id] = new ReservationState
             {
                 Id = id, HospitalId = hospitalId, IncidentId = incidentId, Specialty = Norm(specialty),
-                Summary = patientSummary, Status = "HELD", CreatedUtc = DateTime.UtcNow,
+                Summary = patientSummary, Status = "HELD", CreatedUtc = DateTime.UtcNow, Kind = kind,
             };
             return id;
         }
@@ -120,7 +137,7 @@ public class HospitalRegistry
             }
             r.EtaMinutes = etaMinutes;
             r.Status = "INBOUND";
-            return $"{h.Name} ED alerted: {r.Summary}; ETA {etaMinutes} min; ICU bed held" +
+            return $"{h.Name} ED alerted: {r.Summary}; ETA {etaMinutes} min; {(r.Kind == "ICU" ? "ICU" : "emergency")} bed held" +
                    (held > 0 ? $"; {r.BloodHeld} blood cross-matched" : "");
         }
     }
@@ -143,7 +160,8 @@ public class HospitalRegistry
         lock (Gate)
         {
             if (!Reservations.TryGetValue(reservationId, out var r) || r.Status == "ADMITTED") return false;
-            Hospitals[r.HospitalId].IcuFree++;
+            if (r.Kind == "ICU") Hospitals[r.HospitalId].IcuFree++;
+            else Hospitals[r.HospitalId].GeneralFree++;
             r.Status = "CANCELLED";
             return true;
         }
@@ -165,6 +183,36 @@ public class HospitalRegistry
         lock (Gate) return Hospitals.Values.Sum(h => h.IcuFree);
     }
 
+    /// <summary>
+    /// A doctor at hospitalId needs a patient moved to a hospital that can treat them (e.g. a child with a head
+    /// injury needs neurosurgery). The hospital system books the ALS ambulance itself, by calling the GoldenHour
+    /// command engine (Python) through its NuGet Graft; the engine gets the unit from 108 Dispatch (Java) and
+    /// the receiving bed from this registry. specialty: neuro, burns, cardiac, trauma, pediatric, obstetric.
+    /// Returns the engine's answer as JSON with its call id.
+    /// </summary>
+    public static string RequestTransfer(string hospitalId, string specialty, int severity, string reason)
+    {
+        HospitalState? h;
+        lock (Gate)
+        {
+            if (!Hospitals.TryGetValue(hospitalId, out h))
+                throw new ArgumentException($"Unknown hospital {hospitalId}");
+        }
+        // Outside the lock: the engine plans in the background and calls back into FindBeds and ReserveBed.
+        var answer = GoldenHourEngine.HospitalLink.RequestTransfer(h.Id, h.Name, h.Lat, h.Lon, Norm(specialty),
+            Math.Clamp(severity, 1, 5), reason ?? "");
+        var callId = JsonDocument.Parse(answer).RootElement.GetProperty("call").GetString() ?? "";
+        lock (Gate)
+        {
+            Transfers.Add(new TransferState
+            {
+                HospitalId = h.Id, CallId = callId, Specialty = Norm(specialty), Reason = reason ?? "",
+                CreatedUtc = DateTime.UtcNow,
+            });
+        }
+        return answer;
+    }
+
     /// <summary>The whole bed board (hospitals, beds, blood, inbound patients) as JSON, in one round trip.</summary>
     public static string BoardJson()
     {
@@ -180,8 +228,10 @@ public class HospitalRegistry
                     .Select(r => new
                     {
                         id = r.Id, incidentId = r.IncidentId, status = r.Status, eta = r.EtaMinutes,
-                        summary = r.Summary, blood = r.BloodHeld,
+                        summary = r.Summary, blood = r.BloodHeld, kind = r.Kind,
                     }),
+                transfers = Transfers.Where(t => t.HospitalId == h.Id).OrderByDescending(t => t.CreatedUtc).Take(3)
+                    .Select(t => new { callId = t.CallId, specialty = t.Specialty, reason = t.Reason }),
             });
             return JsonSerializer.Serialize(board);
         }
@@ -212,8 +262,14 @@ public class HospitalRegistry
     private sealed class ReservationState
     {
         public string Id = "", HospitalId = "", IncidentId = "", Specialty = "", Summary = "", Status = "";
-        public string BloodHeld = "";
+        public string BloodHeld = "", Kind = "ICU";
         public int EtaMinutes;
+        public DateTime CreatedUtc;
+    }
+
+    private sealed class TransferState
+    {
+        public string HospitalId = "", CallId = "", Specialty = "", Reason = "";
         public DateTime CreatedUtc;
     }
 }

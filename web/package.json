@@ -4,13 +4,14 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 5173",
+    "dev": "vite --port 5173",
     "build": "tsc -b && vite build",
-    "preview": "vite preview --host 0.0.0.0 --port 5173"
+    "preview": "vite preview --port 4173"
   },
   "dependencies": {
-    "@graft/nuget-hospitalnetwork": "file:grafts/graft-nuget-hospitalnetwork-1.0.0.tgz",
-    "@graft/pypi-goldenhour-command": "file:grafts/graft-pypi-goldenhour-command-1.1.0.tgz",
+    "@graft/npm-traffic-signals": "file:grafts/graft-npm-traffic-signals-1.1.0.tgz",
+    "@graft/nuget-hospitalnetwork": "file:grafts/graft-nuget-hospitalnetwork-1.1.0.tgz",
+    "@graft/pypi-goldenhour-command": "file:grafts/graft-pypi-goldenhour-command-1.2.0.tgz",
     "leaflet": "^1.9.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
