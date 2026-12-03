@@ -1,0 +1,32 @@
+# GoldenHour - every system is a plain class in its own language, hosted by Graftcode Gateway.
+# Ports: <ws> for Graft calls, <http> for Vision (/GV) and MCP (/mcp).
+name: goldenhour
+
+services:
+  dispatch:            # 108 Emergency Dispatch - Java 21
+    build:
+      context: .
+      dockerfile: services/dispatch-java/Dockerfile
+    image: goldenhour/dispatch-java
+    env_file: .env
+    ports: ["7101:80", "7102:81"]
+
+  hospital:            # District Hospital Network - C# / .NET 8
+    build:
+      context: .
+      dockerfile: services/hospital-dotnet/Dockerfile
+    image: goldenhour/hospital-dotnet
+    env_file: .env
+    ports: ["7201:80", "7202:81"]
+
+  command:             # GoldenHour Command Engine - Python 3.12 (Gemini, routing, triage)
+    build:
+      context: .
+      dockerfile: services/command-python/Dockerfile
+    image: goldenhour/command-python
+    env_file: .env
+    environment:
+      DISPATCH_HOST: ws://dispatch:80/ws
+      HOSPITAL_HOST: ws://hospital:80/ws
+    ports: ["7301:80", "7302:81"]
+    depends_on: [dispatch, hospital]

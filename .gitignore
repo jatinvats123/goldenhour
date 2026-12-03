@@ -1,0 +1,23 @@
+# secrets
+.env
+*.env.local
+
+# tooling binaries
+tools/gg-linux/*.deb
+
+# throwaway Graftcode experiments from day 1 (kept on disk, not part of the app)
+spike/
+
+# build output
+node_modules/
+dist/
+build/
+bin/
+obj/
+target/
+out/
+__pycache__/
+*.pyc
+.venv/
+.graftcode/
+*.log
