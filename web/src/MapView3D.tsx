@@ -8,6 +8,7 @@ import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { Hospital, Incident, LatLon, Signal, Unit } from "./types";
+import { C, SIGNAL_COLOR, STATUS_COLOR, neutral } from "./palette";
 
 maplibregl.setWorkerUrl(workerUrl);
 
@@ -29,15 +30,11 @@ const HOME = { center: [77.36, 28.567] as Pt, zoom: 13.3, pitch: 55, bearing: -1
 const LAT0 = 28.57, KX = 111320 * Math.cos((LAT0 * Math.PI) / 180), KY = 110540;
 const MOVE_MS = 380;            // the snapshot arrives every ~350 ms: glide between positions over that time
 const AMB_LEN = 6.8;            // metres
-const STATUS_COLOR: Record<string, string> = {
-  AVAILABLE: "#22c55e", EN_ROUTE: "#f59e0b", ON_SCENE: "#ef4444", TRANSPORTING: "#38bdf8", AT_HOSPITAL: "#a78bfa",
-};
 const STATUS_TEXT: Record<string, string> = {
   AVAILABLE: "free at its station", EN_ROUTE: "driving to the scene", ON_SCENE: "on scene, stabilising the patient",
   TRANSPORTING: "taking the patient to hospital", AT_HOSPITAL: "handing over at the hospital",
 };
 const SIREN = new Set(["EN_ROUTE", "ON_SCENE", "TRANSPORTING"]);
-const SIGNAL_COLOR: Record<string, string> = { GREEN: "#22c55e", SCHEDULED: "#ef4444", CLEARED: "#f59e0b" };
 const PHASE_TEXT: Record<string, string> = {
   QUEUED: "waiting for a free ambulance", EN_ROUTE: "ambulance en route", ON_SCENE: "on scene",
   TRANSPORTING: "to hospital", HANDED_OVER: "handed over", FAILED: "could not be dispatched",
@@ -80,17 +77,25 @@ function pointAt(t: Track, d: number): Pt {
   return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
 }
 
+/** A style paint value with every colour in it greyed (plain values and the colours inside expressions). */
+function greyed(v: unknown): unknown {
+  if (typeof v === "string") return /^(#[0-9a-f]{3,8}$|rgba?\(|hsla?\()/i.test(v.trim()) ? neutral(v) : v;
+  if (Array.isArray(v)) return v.map(greyed);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, greyed(x)]));
+  return v;
+}
+
 // Building walls: dark panels with a few lit windows, drawn in code.
 function windowPattern(): ImageData {
   const S = 64, c = document.createElement("canvas");
   c.width = c.height = S;
   const x = c.getContext("2d")!;
-  x.fillStyle = "#273244"; x.fillRect(0, 0, S, S);
+  x.fillStyle = "#2b2b2d"; x.fillRect(0, 0, S, S);
   let seed = 7;
   const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
   for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) {
     const v = rnd();
-    x.fillStyle = v < 0.16 ? "#f2c879" : v < 0.22 ? "#9fbbe0" : "#1d2635";
+    x.fillStyle = v < 0.13 ? "#e0c48c" : v < 0.19 ? "#b5b6b8" : "#1f1f21";
     x.fillRect(5 + k * 16, 6 + r * 16, 6, 5);
   }
   return x.getImageData(0, 0, S, S);
@@ -201,8 +206,16 @@ export default function MapView3D(props: Props) {
 
     map.on("load", () => {
       window.clearTimeout(failTimer);
-      try { map.setSky({ "sky-color": "#070b14", "horizon-color": "#1a2740", "fog-color": "#0a0e14", "sky-horizon-blend": 0.6, "horizon-fog-blend": 0.6, "fog-ground-blend": 0.4 }); } catch { /* older style spec */ }
-      map.setLight({ anchor: "map", color: "#d8e2ff", intensity: 0.45, position: [1.3, 210, 40] });
+      // The basemap in greys of the same lightness, so the map matches the control room's palette.
+      for (const layer of map.getStyle().layers) {
+        if (layer.id.startsWith("gh-")) continue;
+        for (const [prop, value] of Object.entries((layer as { paint?: Record<string, unknown> }).paint ?? {})) {
+          if (!prop.endsWith("color")) continue;
+          try { map.setPaintProperty(layer.id, prop as any, greyed(value)); } catch { /* a value MapLibre will not take back: leave it */ }
+        }
+      }
+      try { map.setSky({ "sky-color": "#0f0f10", "horizon-color": "#262628", "fog-color": "#121213", "sky-horizon-blend": 0.6, "horizon-fog-blend": 0.6, "fog-ground-blend": 0.4 }); } catch { /* older style spec */ }
+      map.setLight({ anchor: "map", color: "#f1efe9", intensity: 0.45, position: [1.3, 210, 40] });
       if (map.getLayer("building")) map.setLayoutProperty("building", "visibility", "none");
       map.addImage("gh-windows", windowPattern());
       const firstLabel = map.getStyle().layers.find((l) => l.type === "symbol")?.id;
@@ -224,23 +237,23 @@ export default function MapView3D(props: Props) {
       } }, firstLabel);
       map.addSource("gh-sig", { type: "geojson", data: empty });
       map.addLayer({ id: "gh-sig", type: "circle", source: "gh-sig", minzoom: 12.5, paint: {
-        "circle-radius": 2.6, "circle-color": "#7c8aa0", "circle-stroke-color": "#0b1017", "circle-stroke-width": 1,
+        "circle-radius": 2.6, "circle-color": C.idle, "circle-stroke-color": C.ink, "circle-stroke-width": 1,
       } });
       map.addSource("gh-routes", { type: "geojson", data: empty });
       map.addLayer({ id: "gh-route-glow", type: "line", source: "gh-routes", filter: ["==", ["get", "kind"], "hosp"],
         layout: { "line-cap": "round", "line-join": "round" },
-        paint: { "line-color": "#22d3ee", "line-width": 13, "line-blur": 6, "line-opacity": ["case", ["get", "strong"], 0.28, 0.1] } });
+        paint: { "line-color": C.ink, "line-width": ["case", ["get", "strong"], 8, 5], "line-opacity": 0.55 } });
       map.addLayer({ id: "gh-route-hosp", type: "line", source: "gh-routes", filter: ["==", ["get", "kind"], "hosp"],
         layout: { "line-cap": "round", "line-join": "round" },
-        paint: { "line-color": "#22d3ee", "line-width": ["case", ["get", "strong"], 4.5, 2.5], "line-opacity": ["case", ["get", "strong"], 0.95, 0.5] } });
+        paint: { "line-color": C.transit, "line-width": ["case", ["get", "strong"], 4.5, 2.5], "line-opacity": ["case", ["get", "strong"], 0.95, 0.5] } });
       map.addLayer({ id: "gh-route-scene", type: "line", source: "gh-routes", filter: ["==", ["get", "kind"], "scene"],
         layout: { "line-cap": "round", "line-join": "round" },
-        paint: { "line-color": "#f59e0b", "line-width": 4.5, "line-dasharray": [0.6, 2.2] } });
+        paint: { "line-color": C.accent, "line-width": 4.5, "line-dasharray": [0.6, 2.2] } });
       map.addSource("gh-sig-active", { type: "geojson", data: empty });
       map.addLayer({ id: "gh-sig-glow", type: "circle", source: "gh-sig-active", paint: {
-        "circle-radius": 13, "circle-color": ["get", "c"], "circle-opacity": 0.3, "circle-blur": 0.8 } });
+        "circle-radius": 9, "circle-color": ["get", "c"], "circle-opacity": 0.2 } });
       map.addLayer({ id: "gh-sig-active", type: "circle", source: "gh-sig-active", paint: {
-        "circle-radius": 5.5, "circle-color": ["get", "c"], "circle-stroke-color": "#05070b", "circle-stroke-width": 2 } });
+        "circle-radius": 5.5, "circle-color": ["get", "c"], "circle-stroke-color": C.ink, "circle-stroke-width": 2 } });
       map.addLayer(ambulanceLayer());
       setReady(true);
       raf = requestAnimationFrame(frame);
@@ -319,7 +332,7 @@ export default function MapView3D(props: Props) {
         const lamp = (c: number) => new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.35, 0.25), new THREE.MeshBasicMaterial({ color: c }));
         a.red = lamp(0xff2020); a.blue = lamp(0x2060ff);
         a.red.position.set(-0.45, 0.9, model.topZ + 0.12); a.blue.position.set(0.45, 0.9, model.topZ + 0.12);
-        a.halo = new THREE.Mesh(new THREE.CircleGeometry(5, 40), new THREE.MeshBasicMaterial({ color: 0xff2020, transparent: true, opacity: 0.28, depthWrite: false }));
+        a.halo = new THREE.Mesh(new THREE.CircleGeometry(5, 40), new THREE.MeshBasicMaterial({ color: 0xff2020, transparent: true, opacity: 0.18, depthWrite: false }));
         a.halo.position.z = 0.15;
         a.obj.add(a.red, a.blue, a.halo);
         scene.add(a.obj);
@@ -409,7 +422,7 @@ export default function MapView3D(props: Props) {
       }
       a.status = u.status; a.incidentId = u.incidentId; a.level = u.level;
       a.tagEl.textContent = `${u.unitId.slice(-2)} ${u.level}`;
-      a.tagEl.style.borderColor = STATUS_COLOR[u.status] ?? "#94a3b8";
+      a.tagEl.style.borderColor = STATUS_COLOR[u.status] ?? C.busy;
       a.tagEl.title = `${u.unitId} (${u.level}) · ${STATUS_TEXT[u.status] ?? u.status}${u.incidentId ? " · " + u.incidentId : ""} · ${u.station}\nClick to follow`;
     }
     for (const [id, a] of ambs.current) if (!seen.has(id)) {
@@ -430,7 +443,7 @@ export default function MapView3D(props: Props) {
       const c: Pt = [h.lon, h.lat];
       feats.push(poly(rect(c, 78, 46), 34, 0, "#e9eef3"));
       feats.push(poly(rect([c[0], c[1] - 30 / KY], 30, 10), 5, 0, "#d11a2a"));                 // emergency entrance canopy
-      feats.push(poly(rect([c[0] - 33 / KX, c[1]], 6, 40), 30, 4, "#7fb4e6"));                 // glass stair tower
+      feats.push(poly(rect([c[0] - 33 / KX, c[1]], 6, 40), 30, 4, "#a9b2ba"));                 // glass stair tower
       feats.push(poly(rect([c[0], c[1] + 8 / KY], 34, 9), 34.8, 34, "#e11d2e"));               // red cross on the roof
       feats.push(poly(rect([c[0], c[1] + 8 / KY], 9, 30), 34.8, 34, "#e11d2e"));
       const tone = h.icuFree === 0 ? "full" : h.icuFree <= 1 ? "low" : "ok";
@@ -495,7 +508,7 @@ export default function MapView3D(props: Props) {
     const map = mapRef.current;
     if (!ready || !map) return;
     (map.getSource("gh-sig-active") as maplibregl.GeoJSONSource | undefined)?.setData({ type: "FeatureCollection",
-      features: activeSignals.map((s) => ({ type: "Feature", properties: { c: SIGNAL_COLOR[s.state] ?? "#7c8aa0" }, geometry: { type: "Point", coordinates: [s.lon, s.lat] } })) });
+      features: activeSignals.map((s) => ({ type: "Feature", properties: { c: SIGNAL_COLOR[s.state] ?? C.idle }, geometry: { type: "Point", coordinates: [s.lon, s.lat] } })) });
   }, [ready, activeSignals]);
 
   // ---------- fly to the incident the operator picked ----------
@@ -517,7 +530,7 @@ export default function MapView3D(props: Props) {
     <>
       <div ref={el} className="map map3d" />
       {card && (
-        <div className="follow-card" style={{ borderLeftColor: STATUS_COLOR[card.status] ?? "#22d3ee" }}>
+        <div className="follow-card" style={{ borderLeftColor: STATUS_COLOR[card.status] ?? C.transit }}>
           <div className="fc-title">Following {card.id} <span>{card.level}</span></div>
           <div>{STATUS_TEXT[card.status] ?? card.status}{card.inc ? ` · ${card.inc.id}` : ""}</div>
           {card.inc?.hospitalName && card.status !== "AVAILABLE" &&

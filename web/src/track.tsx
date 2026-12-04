@@ -6,6 +6,7 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { command } from "./graft";
 import type { FamilyView } from "./types";
+import { C, PHASE_COLOR } from "./palette";
 
 export function PhoneShell({ sub, children }: { sub: string; children: ReactNode }) {
   return (
@@ -77,7 +78,7 @@ export function FamilyStatus({ v }: { v: FamilyView }) {
   );
 }
 
-const unitColor: Record<string, string> = { EN_ROUTE: "#f59e0b", ON_SCENE: "#ef4444", TRANSPORTING: "#38bdf8", HANDED_OVER: "#a78bfa" };
+const unitColor = PHASE_COLOR;
 
 /** Live map for one incident: the patient, the ambulance driving its real road route, the hospital. */
 export function LiveMap({ v }: { v: FamilyView }) {
@@ -111,7 +112,7 @@ export function LiveMap({ v }: { v: FamilyView }) {
     if (v.unitPos && v.phase !== "HANDED_OVER") {
       const icon = L.divIcon({
         className: "unit-icon busy",
-        html: `<div class="unit" style="--c:${unitColor[v.phase] ?? "#94a3b8"}"><span>${v.unitId.slice(-2)}</span><b>${v.unitLevel}</b></div>`,
+        html: `<div class="unit" style="--c:${unitColor[v.phase] ?? C.busy}"><span>${v.unitId.slice(-2)}</span><b>${v.unitLevel}</b></div>`,
         iconSize: [34, 34], iconAnchor: [17, 17],
       });
       if (s.amb) { s.amb.setLatLng(v.unitPos); s.amb.setIcon(icon); }
@@ -123,11 +124,11 @@ export function LiveMap({ v }: { v: FamilyView }) {
       s.routeKey = routeKey;
       s.routes.clearLayers();
       if (v.phase === "EN_ROUTE" && v.routeToScene?.length) {
-        L.polyline(v.routeToScene, { color: "#f59e0b", weight: 5, opacity: 0.95, dashArray: "2 9", lineCap: "round" }).addTo(s.routes);
+        L.polyline(v.routeToScene, { color: C.accent, weight: 5, opacity: 0.95, dashArray: "2 9", lineCap: "round" }).addTo(s.routes);
       }
       if (v.routeToHospital?.length && v.phase !== "HANDED_OVER") {
         const live = v.phase === "TRANSPORTING";
-        L.polyline(v.routeToHospital, { color: "#22d3ee", weight: live ? 5 : 3, opacity: live ? 0.95 : 0.5 }).addTo(s.routes);
+        L.polyline(v.routeToHospital, { color: C.transit, weight: live ? 5 : 3, opacity: live ? 0.95 : 0.5 }).addTo(s.routes);
       }
     }
     // Re-frame when the phase changes: ambulance and patient first, then patient and hospital.

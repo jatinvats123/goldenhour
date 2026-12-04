@@ -180,7 +180,7 @@ export default function CallerPage() {
       <div className="ph-card speak-card">
         <div className="ph-ask">What happened? Speak in Hindi or English.</div>
         <button className={`talk${rec ? " on" : ""}`} disabled={busy} onClick={() => (rec ? send(rec) : speak())}
-          style={rec ? { boxShadow: `0 0 0 ${6 + Math.min(1, level * 2) * 22}px #ef444433` } : undefined}>
+          style={rec ? { boxShadow: `0 0 0 ${6 + Math.min(1, level * 2) * 22}px rgb(214 90 78 / .2)` } : undefined}>
           {busy ? "Sending…" : rec ? <>Tap to send<small>{secs.toFixed(0)} s</small></> : <>Tap and speak<small>tap again to send</small></>}
         </button>
         {!touch && !rec && (

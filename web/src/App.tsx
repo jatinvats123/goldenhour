@@ -3,7 +3,9 @@ import MapView from "./MapView";
 import { command, hospitals as hospitalApi, onBrowserCall, traffic } from "./graft";
 import { renderSVG } from "uqr";
 import { startRecording, type Recorder } from "./recorder";
-import type { Hospital, Incident, RoutingWhere, Signal, Snapshot, TraceEntry, TrafficStats } from "./types";
+import type { Hospital, Incident, Signal, Snapshot, TraceEntry, TrafficStats } from "./types";
+import HowItWorks from "./HowItWorks";
+import { VISION_PORT, routingPlace, shortVersion, version, visionUrl } from "./systems";
 
 // The 3D map loads only in the control room (the phone pages never download it).
 const MapView3D = lazy(() => import("./MapView3D"));
@@ -36,9 +38,6 @@ const RUNTIME: Record<string, { label: string; cls: string }> = {
   festival: { label: "Festival calls", cls: "rt-fest" },
 };
 
-// Each gateway's Graftcode Vision page (its http port, see docker-compose.yml).
-const VISION_PORT = { java: 7102, dotnet: 7202, python: 7302, node: 7402, routing: 7502 } as const;
-
 const PHASE_LABEL: Record<string, string> = {
   QUEUED: "Waiting for a free ambulance", EN_ROUTE: "Ambulance en route", ON_SCENE: "Stabilising on scene",
   TRANSPORTING: "Transporting to hospital", HANDED_OVER: "Handed over", PLANNING: "Planning",
@@ -54,31 +53,42 @@ const TRANSFER_REASON: Record<string, string> = {
 const SPEECH_LANGS = [{ code: "hi-IN", label: "हिन्दी" }, { code: "en-IN", label: "English" }];
 const MAX_RECORDING_S = 30;
 
-/** "Java 21.0.13.1 (Microsoft)" -> "21.0.13.1"; a runtime that did not answer shows as offline. */
-function version(info?: string) {
-  return info?.match(/\d+(\.\d+)+/)?.[0] ?? "offline";
-}
-
 function Badge({ rt }: { rt: string }) {
   const r = RUNTIME[rt] ?? { label: rt, cls: "" };
   return <span className={`rt ${r.cls}`}>{r.label}</span>;
 }
 
-/** Road routing: the same Python module either inside the engine's process or as its own service. Which one is
- *  a single setting (ROUTING_HOST), read when the engine starts; no code changes between the two. */
-function RoutingBadge({ where }: { where?: RoutingWhere }) {
-  const mode = where?.mode ?? "offline";
-  const inside = mode === "in-process";
-  const tip = inside
-    ? "Road routing runs inside the engine's own Python process (ROUTING_HOST=inmemory): one program, no network hop. Same code, same calls."
-    : mode === "service"
-      ? `Road routing runs as its own service (ROUTING_HOST=${where?.host}): its own gateway and container. Same code, same calls.`
-      : "Road routing is not answering";
+/** Every system in one strip: language, version, and where road routing runs. Each cell opens its Graftcode Vision page. */
+function SystemsStrip({ snap, connected }: { snap: Snapshot | null; connected: boolean }) {
+  const rt = snap?.runtimes;
+  const place = routingPlace(rt?.routing);
+  const cells = [
+    { name: "Java", what: "108 Dispatch", info: rt?.java, parts: 1, port: VISION_PORT.java },
+    { name: ".NET", what: "Hospital Network", info: rt?.dotnet, parts: 1, port: VISION_PORT.dotnet },
+    { name: "Python", what: "Command Engine", info: rt?.python, parts: 2, port: VISION_PORT.python },
+    { name: "Node.js", what: "Traffic Signals", info: rt?.node, parts: 1, port: VISION_PORT.node },
+  ];
   return (
-    <a className="vision" href={`http://localhost:${inside ? VISION_PORT.python : VISION_PORT.routing}/GV`} target="_blank"
-      rel="noreferrer" title={tip}>
-      <Badge rt="routing" /><small className={`route-mode ${mode}`}>{inside ? "in-process" : mode === "service" ? "own service" : "offline"}</small>
-    </a>
+    <div className="systems" role="group" aria-label="Systems">
+      <span className={`live${connected ? "" : " off"}`}><b>{connected ? "Live" : "Offline"}</b></span>
+      {cells.map((c) => {
+        const v = snap ? shortVersion(c.info, c.parts) : "...";
+        return (
+          <a key={c.name} href={visionUrl(c.port)} target="_blank" rel="noreferrer"
+            title={`${c.what} (${c.name} ${version(c.info)}): open its Graftcode Vision page`}>
+            <b>{c.name}</b><small className={v === "offline" ? "offline" : ""}>{v}</small>
+          </a>
+        );
+      })}
+      <a href={place.vision} target="_blank" rel="noreferrer"
+        title={place.mode === "in-process"
+          ? "Road routing runs inside the engine's own Python process (ROUTING_HOST=inmemory). Same code, same calls."
+          : place.mode === "service"
+            ? `Road routing runs as its own service (ROUTING_HOST=${rt?.routing?.host}). Same code, same calls.`
+            : "Road routing is not answering"}>
+        <b>Routing</b><small className={place.mode}>{snap ? place.label : "..."}</small>
+      </a>
+    </div>
   );
 }
 
@@ -217,23 +227,25 @@ function HospitalBoard({ list, onIcu, onTransfer }: {
   );
 }
 
-function TracePanel({ trace, stats, showPolls, setShowPolls }: {
+function TracePanel({ trace, stats, showPolls, setShowPolls, open, onToggle }: {
   trace: TraceEntry[]; stats: Snapshot["stats"]; showPolls: boolean; setShowPolls: (v: boolean) => void;
+  open: boolean; onToggle: () => void;
 }) {
-  const rows = trace.filter((t) => showPolls || t.kind === "action").slice(-40).reverse();
+  const rows = trace.filter((t) => showPolls || t.kind === "action").slice(open ? -200 : -40).reverse();
   const pairs = Object.entries(stats).filter(([k]) => !k.startsWith("agent") && !k.startsWith("browser->")
     && !k.startsWith("festival") && !k.endsWith("->python"));
   const inbound = Object.entries(stats).filter(([k]) => k === "dotnet->python" || k === "phone->python");
   return (
     <div className="trace">
       <div className="trace-head">
-        <div className="panel-title">Live Graftcode calls <span className="sub">every arrow is a direct method call into another system, most across languages · no REST, no DTOs, no API clients</span></div>
+        <div className="panel-title">Live Graftcode calls <span className="sub">each row is a direct method call into another system, most across languages. No REST, no DTOs, no API clients.</span></div>
         <div className="pairs">
           {[...pairs, ...inbound].map(([k, v]) => {
             const [a, b] = k.split("->");
             return <span key={k} className="pair"><Badge rt={a} />→<Badge rt={b} /> <b>{v.calls}</b> calls{v.avgMs > 0 ? ` · ${v.avgMs.toFixed(1)} ms avg` : ""}</span>;
           })}
           <label className="toggle"><input type="checkbox" checked={showPolls} onChange={(e) => setShowPolls(e.target.checked)} /> show polling + GPS</label>
+          <button className="expand" onClick={onToggle} aria-expanded={open}>{open ? "Shrink" : "Expand"}</button>
         </div>
       </div>
       <div className="trace-rows">
@@ -300,6 +312,8 @@ export default function App() {
   const [showPolls, setShowPolls] = useState(false);
   const [connected, setConnected] = useState(false);
   const [phones, setPhones] = useState(false);
+  const [view, setView] = useState<"room" | "how">("room");
+  const [logOpen, setLogOpen] = useState(false);
   const lastTrace = useRef(0);
 
   const pushTrace = useCallback((entries: TraceEntry[]) => {
@@ -495,7 +509,7 @@ export default function App() {
   const pendingCalls = (snap?.calls ?? []).filter((c) => c.status !== "dispatched");
 
   return (
-    <div className="app">
+    <div className={`app${logOpen ? " log-open" : ""}`}>
       <header>
         <div className="brand">
           <svg viewBox="0 0 32 32" className="logo"><circle cx="16" cy="16" r="13" /><path d="M16 8v8l5 3" /></svg>
@@ -509,25 +523,14 @@ export default function App() {
           <div className={waiting ? "kpi-wait" : ""}><b>{freeUnits}/{snap?.units.length ?? 0}</b><span>{waiting ? `${waiting} calls waiting` : "ambulances free"}</span></div>
           <div><b>{icuFree}</b><span>ICU beds free</span></div>
           <div className="kpi-green" title={greenStats ? `Simulated: ${greenStats.signalsPreempted} signals held green; assumes ${greenStats.assumptions}` : "Traffic system offline"}>
-            <b>{greenStats ? greenStats.minutesSaved.toFixed(1) : "–"}</b><span>min saved · green corridors</span>
+            <b>{greenStats ? greenStats.minutesSaved.toFixed(1) : "-"}</b><span>min saved by green corridors</span>
           </div>
         </div>
-        <button className="phones-btn" onClick={() => setPhones(true)} title="Public link for judges' phones">Judges' phones</button>
-        <div className="runtimes">
-          <span className={`conn ${connected ? "on" : "off"}`}>{connected ? "LIVE" : "OFFLINE"}</span>
-          {snap && <>
-            {(["java", "dotnet", "python", "node"] as const).map((rt) => (
-              <a key={rt} className="vision" href={`http://localhost:${VISION_PORT[rt]}/GV`} target="_blank" rel="noreferrer"
-                title={`Graftcode Vision: the ${RUNTIME[rt].label} system's live API, as other languages see it`}>
-                <Badge rt={rt} /><small>{version(snap.runtimes[rt])}</small>
-              </a>
-            ))}
-            <RoutingBadge where={snap.runtimes.routing} />
-            <Badge rt="browser" />
-          </>}
-        </div>
-        <div className="zero">
-          <div><b>0</b> REST endpoints</div><div><b>0</b> DTO classes</div><div><b>0</b> API clients</div><div><b>0</b> MCP schemas</div>
+        <div className="head-right">
+          <SystemsStrip snap={snap} connected={connected} />
+          <button className={`head-btn${view === "how" ? " on" : ""}`} onClick={() => setView(view === "how" ? "room" : "how")}
+            aria-pressed={view === "how"}>{view === "how" ? "Back to map" : "How it works"}</button>
+          <button className="head-btn" onClick={() => setPhones(true)} title="Public link for judges' phones">Judges' phones</button>
         </div>
       </header>
       {phones && <PhonesPanel onClose={() => setPhones(false)} />}
@@ -560,7 +563,7 @@ export default function App() {
                 <button key={l.code} className={lang === l.code ? "on" : ""} onClick={() => setLang(l.code)}>{l.label}</button>))}</>}
             <button className="festival" disabled={!!snap?.festival} onClick={() => command.festival(20)}
               title="A scripted Diwali-night rush: 20 calls in about 20 seconds, more than there are ambulances">
-              {snap?.festival ? "Festival rush running…" : "Festival night ✦ 20 calls"}
+              {snap?.festival ? "Festival rush running…" : "Festival night: 20 calls"}
             </button>
           </div>
           {error && <div className="error">{error}</div>}
@@ -607,7 +610,9 @@ export default function App() {
           <HospitalBoard list={board} onIcu={onIcu} onTransfer={onTransfer} />
         </aside>
       </main>
-      <TracePanel trace={trace} stats={snap?.stats ?? {}} showPolls={showPolls} setShowPolls={setShowPolls} />
+      <TracePanel trace={trace} stats={snap?.stats ?? {}} showPolls={showPolls} setShowPolls={setShowPolls}
+        open={logOpen} onToggle={() => setLogOpen((o) => !o)} />
+      {view === "how" && <HowItWorks snap={snap} />}
     </div>
   );
 }

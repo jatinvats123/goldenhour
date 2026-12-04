@@ -9,6 +9,9 @@
     "preview": "vite preview --port 4173"
   },
   "dependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource/ibm-plex-sans": "^5.3.0",
+    "@fontsource/ibm-plex-sans-devanagari": "^5.3.0",
     "@graft/npm-traffic-signals": "file:grafts/graft-npm-traffic-signals-1.1.0.tgz",
     "@graft/nuget-hospitalnetwork": "file:grafts/graft-nuget-hospitalnetwork-1.1.0.tgz",
     "@graft/pypi-goldenhour-command": "file:grafts/graft-pypi-goldenhour-command-1.2.0.tgz",

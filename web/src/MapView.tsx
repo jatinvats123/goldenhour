@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import type { Hospital, Incident, Signal, Unit } from "./types";
+import { C, STATUS_COLOR } from "./palette";
 
 interface Props {
   units: Unit[];
@@ -13,12 +14,8 @@ interface Props {
   onMapDispatch: (lat: number, lon: number, injury: string, severity: number) => void;
 }
 
-const STATUS_COLOR: Record<string, string> = {
-  AVAILABLE: "#22c55e", EN_ROUTE: "#f59e0b", ON_SCENE: "#ef4444", TRANSPORTING: "#38bdf8", AT_HOSPITAL: "#a78bfa",
-};
-
 function unitIcon(u: Unit) {
-  const c = STATUS_COLOR[u.status] ?? "#94a3b8";
+  const c = STATUS_COLOR[u.status] ?? C.busy;
   const busy = u.status !== "AVAILABLE";
   return L.divIcon({
     className: `unit-icon${busy ? " busy" : ""}`,
@@ -36,7 +33,7 @@ function hospitalIcon(h: Hospital) {
   });
 }
 
-// Red: being handled. Violet: waiting in the queue for a free ambulance. Green: handed over.
+// Red: being handled. Grey, dashed: waiting in the queue for a free ambulance. Green: handed over.
 function incidentIcon(i: Incident) {
   const cls = i.phase === "HANDED_OVER" ? " done" : i.phase === "QUEUED" ? " queued" : i.phase === "FAILED" ? " failed" : "";
   return L.divIcon({
@@ -85,7 +82,7 @@ export default function MapView({ units, incidents, hospitals, focusId, signals,
     // Our own OpenStreetMap road graph (the one the routing engine uses) - visible even offline.
     fetch("/noida_roads.json").then((r) => r.json()).then((g: { nodes: [number, number][]; edges: any[] }) => {
       const lines = g.edges.map((e) => [g.nodes[e[0]], ...e[4], g.nodes[e[1]]] as [number, number][]);
-      L.polyline(lines, { color: "#f5b301", weight: 1.2, opacity: 0.22, interactive: false }).addTo(m);
+      L.polyline(lines, { color: "#c4c3bf", weight: 1, opacity: 0.16, interactive: false }).addTo(m);
     }).catch(() => undefined);
     const sigBase = L.layerGroup().addTo(m);
     const routes = L.layerGroup().addTo(m);
@@ -117,7 +114,7 @@ export default function MapView({ units, incidents, hospitals, focusId, signals,
     if (!L_ || !signals.length) return;
     L_.sigBase.clearLayers();
     for (const s of signals) {
-      L.circleMarker([s.lat, s.lon], { radius: 3, color: "#0b1017", weight: 1, opacity: 1, fillColor: "#7c8aa0", fillOpacity: 0.85 })
+      L.circleMarker([s.lat, s.lon], { radius: 3, color: C.ink, weight: 1, opacity: 1, fillColor: C.idle, fillOpacity: 0.85 })
         .bindTooltip(`<b>Traffic signal</b><br/>${s.name}`, { className: "dark-tip", direction: "top" })
         .addTo(L_.sigBase);
     }
@@ -193,11 +190,11 @@ export default function MapView({ units, incidents, hospitals, focusId, signals,
     for (const i of incidents) {
       const active = i.phase !== "HANDED_OVER";
       if (active && i.routeToScene?.length && i.phase === "EN_ROUTE") {
-        L.polyline(i.routeToScene, { color: "#f59e0b", weight: 4, opacity: 0.9, dashArray: "2 8", lineCap: "round" }).addTo(L_.routes);
+        L.polyline(i.routeToScene, { color: C.accent, weight: 4, opacity: 0.9, dashArray: "2 8", lineCap: "round" }).addTo(L_.routes);
       }
       if (active && i.routeToHospital?.length) {
         L.polyline(i.routeToHospital, {
-          color: "#22d3ee", weight: i.phase === "TRANSPORTING" ? 4 : 2.5, opacity: i.phase === "TRANSPORTING" ? 0.95 : 0.45,
+          color: C.transit, weight: i.phase === "TRANSPORTING" ? 4 : 2.5, opacity: i.phase === "TRANSPORTING" ? 0.95 : 0.45,
         }).addTo(L_.routes);
       }
       L.marker([i.lat, i.lon], { icon: incidentIcon(i), zIndexOffset: active ? 800 : 0, opacity: active ? 1 : 0.45 })
