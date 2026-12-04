@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import MapView from "./MapView";
 import { command, hospitals as hospitalApi, onBrowserCall, traffic } from "./graft";
+import { renderSVG } from "uqr";
 import { startRecording, type Recorder } from "./recorder";
 import type { Hospital, Incident, Signal, Snapshot, TraceEntry, TrafficStats } from "./types";
 
@@ -226,15 +227,20 @@ function PhonesPanel({ onClose }: { onClose: () => void }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     // Asks the local cloudflared for its random public name (through the dev server's /tunnel-info proxy).
-    fetch("/tunnel-info").then((r) => r.json()).then((j) => setHost(j.hostname || null)).catch(() => setFailed(true));
+    // Only a quick-tunnel name is accepted, so nothing else ends up in the QR code.
+    fetch("/tunnel-info").then((r) => r.json())
+      .then((j) => /^[a-z0-9-]+\.trycloudflare\.com$/.test(j.hostname ?? "") ? setHost(j.hostname) : setFailed(true))
+      .catch(() => setFailed(true));
   }, []);
   const url = host ? `https://${host}/report` : "";
+  const qr = useMemo(() => (url ? renderSVG(url, { border: 2 }) : ""), [url]);
   return (
     <div className="overlay" onClick={onClose}>
       <div className="phones" onClick={(e) => e.stopPropagation()}>
         <button className="close" onClick={onClose} aria-label="Close">×</button>
         <div className="phones-title">Report an emergency from your phone</div>
         {url ? <>
+          <div className="phones-qr" role="img" aria-label={`QR code for ${url}`} dangerouslySetInnerHTML={{ __html: qr }} />
           <div className="phones-url">{url.replace("https://", "")}</div>
           <ol className="phones-steps">
             <li>Open the link and allow location and the microphone</li>
