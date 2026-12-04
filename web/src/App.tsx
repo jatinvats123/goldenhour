@@ -38,12 +38,6 @@ const RUNTIME: Record<string, { label: string; cls: string }> = {
   festival: { label: "Festival calls", cls: "rt-fest" },
 };
 
-const PHASE_LABEL: Record<string, string> = {
-  QUEUED: "Waiting for a free ambulance", EN_ROUTE: "Ambulance en route", ON_SCENE: "Stabilising on scene",
-  TRANSPORTING: "Transporting to hospital", HANDED_OVER: "Handed over", PLANNING: "Planning",
-  FAILED: "Could not be dispatched",
-};
-
 const TRANSFER_REASON: Record<string, string> = {
   neuro: "Head injury, needs a neurosurgeon", burns: "Burns over 30% of the body, needs a burns unit",
   cardiac: "Heart attack, needs a cath lab", trauma: "Multiple fractures, needs a trauma surgeon",
@@ -92,21 +86,72 @@ function SystemsStrip({ snap, connected }: { snap: Snapshot | null; connected: b
   );
 }
 
-function Clock({ inc }: { inc: Incident }) {
-  const total = 60;
-  const used = Math.min(total, inc.elapsedMin);
-  const proj = Math.min(total, inc.projectedTotalMin ?? inc.elapsedMin);
-  const R = 26, C = 2 * Math.PI * R;
-  const done = inc.phase === "HANDED_OVER";
+const SEVERITY: Record<number, string> = { 5: "Critical", 4: "Serious", 3: "Moderate", 2: "Minor", 1: "Low" };
+const UNIT_LEVEL: Record<string, string> = { ALS: "advanced (ALS)", BLS: "basic (BLS)" };
+const GOLDEN_HOUR = 60;
+
+/** When each stage of the patient's journey happened or is expected, in minutes after the call. */
+interface Journey { dispatch: number; scene: number; leave: number; hosp: number; now: number; legLeft: number }
+
+function journey(inc: Incident, now: number, simSpeed: number): Journey {
+  const m = (t?: number) => (t === undefined ? NaN : ((t - inc.createdAt) * simSpeed) / 60);
+  let dispatch = NaN, scene = NaN, leave = NaN, hosp = NaN;
+  switch (inc.phase) {
+    case "EN_ROUTE":
+      dispatch = m(inc.legStart); scene = m(inc.legEnd); hosp = inc.projectedTotalMin; leave = hosp - inc.etaHospitalMin;
+      break;
+    case "ON_SCENE":
+      scene = m(inc.arrivedSceneAt ?? inc.legStart); leave = m(inc.legEnd); hosp = leave + inc.etaHospitalMin;
+      break;
+    case "TRANSPORTING":
+      scene = m(inc.arrivedSceneAt); leave = m(inc.legStart); hosp = m(inc.legEnd);
+      break;
+    case "HANDED_OVER":
+      hosp = inc.actualTotalMin ?? m(inc.arrivedHospitalAt); leave = hosp - inc.etaHospitalMin; scene = m(inc.arrivedSceneAt);
+      break;
+  }
+  if (Number.isNaN(scene)) scene = leave - 4;
+  if (Number.isNaN(dispatch)) dispatch = Math.max(0, scene - inc.etaSceneMin);
+  return {
+    dispatch, scene, leave, hosp,
+    now: inc.phase === "HANDED_OVER" ? hosp : inc.elapsedMin,
+    legLeft: inc.legEnd ? Math.max(0, ((inc.legEnd - now) * simSpeed) / 60) : 0,
+  };
+}
+
+/** The whole journey on the 60-minute golden-hour scale: waiting, driving to the scene, on scene, driving to
+ *  hospital. The part still to come is drawn faint. */
+function JourneyBar({ inc, j, thin }: { inc: Incident; j: Journey; thin?: boolean }) {
+  const queued = inc.phase === "QUEUED";
+  const end = queued ? j.now : j.hosp;
+  const scale = Math.max(GOLDEN_HOUR, end || 0, j.now || 0);
+  const pct = (v: number) => `${(Math.max(0, v) / scale) * 100}%`;
+  const parts: [string, number, number][] = [];
+  const add = (cls: string, a: number, b: number) => { if (Number.isFinite(a) && Number.isFinite(b) && b - a > 0.05) parts.push([cls, a, b]); };
+  if (queued) add("j-wait", 0, j.now);
+  else { add("j-wait", 0, j.dispatch); add("j-scene", j.dispatch, j.scene); add("j-on", j.scene, j.leave); add("j-hosp", j.leave, j.hosp); }
   return (
-    <div className="clock" title="Golden hour: minutes since the call (real-world time)">
-      <svg viewBox="0 0 64 64">
-        <circle cx="32" cy="32" r={R} className="clock-bg" />
-        <circle cx="32" cy="32" r={R} className="clock-proj" strokeDasharray={`${(proj / total) * C} ${C}`} />
-        <circle cx="32" cy="32" r={R} className={`clock-used${done ? " done" : ""}`} strokeDasharray={`${(used / total) * C} ${C}`} />
-      </svg>
-      <div className="clock-txt"><b>{(done ? inc.actualTotalMin ?? inc.elapsedMin : inc.elapsedMin).toFixed(0)}</b><span>/60 min</span></div>
+    <div className={`journey${thin ? " thin" : ""}`} aria-hidden="true">
+      {parts.flatMap(([cls, a, b]) => [
+        j.now > a && <i key={cls} className={cls} style={{ left: pct(a), width: pct(Math.min(b, j.now) - a) }} />,
+        b > j.now && <i key={`${cls}-plan`} className={`${cls} plan`} style={{ left: pct(Math.max(a, j.now)), width: pct(b - Math.max(a, j.now)) }} />,
+      ])}
+      {scale > GOLDEN_HOUR && <b className="gh-mark" style={{ left: pct(GOLDEN_HOUR) }} />}
     </div>
+  );
+}
+
+/** "19 waiting · 17 to scene · 4 on scene · 4 to hospital", coloured like the bar. Rounded at the boundaries,
+ *  so the parts add up to the total. */
+function JourneyLegend({ j }: { j: Journey }) {
+  const r = [0, j.dispatch, j.scene, j.leave, j.hosp].map((v) => Math.round(v));
+  const parts = [["j-wait", "waiting"], ["j-scene", "to scene"], ["j-on", "on scene"], ["j-hosp", "to hospital"]]
+    .map(([cls, label], k) => ({ cls, label, min: r[k + 1] - r[k] }))
+    .filter((p, k) => k > 0 || p.min > 0);
+  return (
+    <span className="j-legend">
+      {parts.map((p, k) => <span key={p.cls}>{k > 0 && " · "}<b className={p.cls}>{p.min}</b> {p.label}</span>)}
+    </span>
   );
 }
 
@@ -122,50 +167,88 @@ function SourceTags({ inc }: { inc: Incident }) {
   );
 }
 
+/** One line, in plain words: what is happening to this patient right now. */
+function statusLine(inc: Incident, j: Journey, queuePos: number, now: number, simSpeed: number) {
+  const left = Math.max(1, Math.round(j.legLeft));
+  switch (inc.phase) {
+    case "PLANNING": return "Finding the nearest ambulance and a hospital bed…";
+    case "QUEUED": {
+      const waited = Math.max(0, Math.round(((now - (inc.queuedAt ?? now)) * simSpeed) / 60));
+      return `Waiting for a free ambulance · ${queuePos === 1 ? "next in line" : `#${queuePos} in line`} · ${waited} min so far`;
+    }
+    case "EN_ROUTE": return `Ambulance on the way · arrives in ${left} min`;
+    case "ON_SCENE": return `Crew is treating the patient on scene · leaves in ${left} min`;
+    case "TRANSPORTING": return `Taking the patient to ${inc.hospitalName} · ${left} min away`;
+    case "HANDED_OVER": return `Reached ${inc.hospitalName} · ${Math.round(j.hosp)} min after the call`;
+    case "FAILED": return "Could not send help";
+    default: return inc.phase;
+  }
+}
+
 function IncidentCard({ inc, focused, onFocus, now, simSpeed, fleet, queuePos }: {
   inc: Incident; focused: boolean; onFocus: () => void; now: number; simSpeed: number; fleet: number; queuePos: number;
 }) {
-  const waiting = inc.phase === "QUEUED";
-  const failed = inc.phase === "FAILED";
-  return (
-    <div className={`card inc-card ${inc.phase.toLowerCase()}${focused ? " focused" : ""}`} onClick={onFocus}>
-      <div className="inc-head">
-        <Clock inc={inc} />
-        <div className="inc-main">
-          <div className="inc-title">
-            <span className="inc-id">{inc.id}</span>
-            <span className={`sev sev${inc.severity}`}>SEV {inc.severity}</span>
-            <SourceTags inc={inc} />
-          </div>
-          <div className="inc-sum">{inc.summary || inc.category}</div>
-          <div className="inc-loc">{inc.transferFrom ? `Transfer from ${inc.transferFrom}` : inc.landmark || inc.locationText}</div>
-          <div className={`phase ph-${inc.phase.toLowerCase()}`}>{PHASE_LABEL[inc.phase] ?? inc.phase}</div>
-        </div>
+  const phase = inc.phase.toLowerCase();
+  const j = journey(inc, now, simSpeed);
+  const status = statusLine(inc, j, queuePos, now, simSpeed);
+  const done = inc.phase === "HANDED_OVER";
+  const moving = ["EN_ROUTE", "ON_SCENE", "TRANSPORTING"].includes(inc.phase);
+  const inTime = (done ? j.hosp : inc.projectedTotalMin) <= GOLDEN_HOUR;
+  const sev = <span className={`sev s${inc.severity}`} title={`Severity ${inc.severity} of 5`}>{SEVERITY[inc.severity] ?? `SEV ${inc.severity}`}</span>;
+
+  // A finished patient folds to three short lines; click it to see everything again.
+  if (done && !focused) {
+    return (
+      <div className={`card inc-card compact ${phase}`} onClick={onFocus}>
+        <div className="inc-top"><span className="inc-id">{inc.id}</span>{sev}<span className="inc-sum">{inc.summary || inc.category}</span></div>
+        <div className={`inc-now st-${phase}${inTime ? "" : " late"}`}>{status}</div>
+        <JourneyBar inc={inc} j={j} thin />
       </div>
-      {waiting && (
-        <div className="inc-route">
-          <div className="queued-note">
-            {queuePos === 1 ? "Next in line" : `#${queuePos} in line`} · waiting {Math.max(0, Math.round(((now - (inc.queuedAt ?? now)) * simSpeed) / 60))} min.
-            All {fleet} ambulances are out; the most severe call gets the next free unit.
-          </div>
-        </div>
+    );
+  }
+
+  return (
+    <div className={`card inc-card ${phase}${focused ? " focused" : ""}`} onClick={onFocus}>
+      <div className="inc-top"><span className="inc-id">{inc.id}</span>{sev}<span className="inc-tags"><SourceTags inc={inc} /></span></div>
+      <div className="inc-sum full">{inc.summary || inc.category}</div>
+      <div className="inc-loc">{inc.transferFrom ? `Transfer from ${inc.transferFrom}` : inc.landmark || inc.locationText}</div>
+
+      <div className={`inc-now st-${phase}${done && !inTime ? " late" : ""}`}>{status}</div>
+      {inc.phase === "FAILED" && <div className="inc-note">{inc.steps[inc.steps.length - 1]?.detail}</div>}
+      {inc.phase === "QUEUED" && (
+        <>
+          <JourneyBar inc={inc} j={j} />
+          <div className="inc-note">All {fleet} ambulances are busy. The most serious call gets the next free one.</div>
+        </>
       )}
-      {failed && <div className="inc-route"><div className="bad">{inc.steps[inc.steps.length - 1]?.detail}</div></div>}
-      {!waiting && !failed && inc.unitId && (
-        <div className="inc-route">
-          <div><span className="k">Ambulance</span><b>{inc.unitId}</b> <em>{inc.unitLevel}</em> · ETA {inc.etaSceneMin.toFixed(0)}′</div>
-          <div><span className="k">Hospital</span><b>{inc.hospitalName}</b> · {inc.etaHospitalMin.toFixed(0)}′ drive</div>
-          {inc.corridor && inc.corridor.signals > 0 && (
-            <div title={`Simulated: ${inc.corridor.note}`}><span className="k">Corridor</span><b className="green">{inc.corridor.signals} signals green</b> · {inc.corridor.savedMin.toFixed(1)} min saved</div>
-          )}
-          <div><span className="k">At hospital</span><b className={inc.withinGoldenHour ? "ok" : "bad"}>{inc.projectedTotalMin.toFixed(0)} min</b> after call {inc.withinGoldenHour ? "· inside golden hour" : "· OUTSIDE golden hour"}</div>
-          <div className="card-links">
-            <a href={`/track/${inc.trackToken}`} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Family tracking link ↗</a>
+      {(moving || done) && (
+        <>
+          <div className="j-row">
+            <JourneyBar inc={inc} j={j} />
+            <span className={`j-total ${inTime ? "ok" : "bad"}`}
+              title={done ? "Minutes from the call to the hospital, out of the 60-minute golden hour"
+                : "Expected minutes from the call to the hospital, out of the 60-minute golden hour"}>
+              {done ? "" : "~"}{Math.round(done ? j.hosp : inc.projectedTotalMin)}/60 min
+            </span>
           </div>
-        </div>
+          <div className="j-meta"><JourneyLegend j={j} /></div>
+          <div className="inc-facts">
+            <div><span className="k">Ambulance</span><span><b>{inc.unitId}</b> · {UNIT_LEVEL[inc.unitLevel] ?? inc.unitLevel}</span></div>
+            {(inc.phase === "EN_ROUTE" || inc.phase === "ON_SCENE") && (
+              <div><span className="k">Hospital</span><span><b>{inc.hospitalName}</b> · bed held, team alerted</span></div>
+            )}
+            {inc.corridor && inc.corridor.signals > 0 && (
+              <div title={`Simulated: ${inc.corridor.note}`}><span className="k">Signals</span><span><b className="green">{inc.corridor.signals} held green</b> · {inc.corridor.savedMin.toFixed(1)} min saved</span></div>
+            )}
+            <div className="card-links">
+              <a href={`/track/${inc.trackToken}`} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Family tracking link ↗</a>
+            </div>
+          </div>
+        </>
       )}
       {focused && (
         <ol className="steps">
+          <li className="steps-title">What each system did</li>
           {inc.source !== "festival" && inc.source !== "hospital" && (
             <li><Badge rt="gemini" /> Understood {inc.voice ? "spoken call" : "call"} <i>({inc.parser})</i>: {inc.category}, {inc.casualties} casualt{inc.casualties === 1 ? "y" : "ies"}, blood {inc.bloodGroup}
               {inc.callText && <div className="detail">“{inc.callText.slice(0, 220)}”</div>}</li>
@@ -173,7 +256,7 @@ function IncidentCard({ inc, focused, onFocus, now, simSpeed, fleet, queuePos }:
           {inc.steps.map((s, k) => (
             <li key={k}><Badge rt={s.runtime} /> {s.label} <span className="ms">{s.ms.toFixed(0)} ms</span><div className="detail">{s.detail}</div></li>
           ))}
-          {inc.alternatives?.length > 0 && <li className="alts">Also considered: {inc.alternatives.map((a) => `${a.name} (${a.eta.toFixed(0)}′, ${a.icu} ICU)`).join(" · ")}</li>}
+          {inc.alternatives?.length > 0 && <li className="alts">Also considered: {inc.alternatives.map((a) => `${a.name} (${a.eta.toFixed(0)} min, ${a.icu} ICU)`).join(" · ")}</li>}
         </ol>
       )}
     </div>
@@ -568,7 +651,7 @@ export default function App() {
           </div>
           {error && <div className="error">{error}</div>}
           {snap?.parser?.last === "rules" && <div className="hint">Call understanding: offline keyword rules{snap.parser.error ? ` (${snap.parser.error.slice(0, 60)})` : ""}</div>}
-          <div className="panel-title">Incidents <span className="sub">click a card for the cross-system timeline</span></div>
+          <div className="panel-title">Incidents <span className="sub">click a card to see what each system did</span></div>
           <div className="incidents">
             {pendingCalls.map((c) => (
               <div key={c.id} className={`call-card ${c.status}`}>

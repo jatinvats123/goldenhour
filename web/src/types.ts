@@ -51,6 +51,11 @@ export interface Incident {
   unitPos: LatLon | null;
   elapsedMin: number;
   goldenHourLeftMin: number;
+  // Engine clock times (unix seconds) of the current leg and of each arrival, used to draw the journey.
+  legStart?: number;
+  legEnd?: number;
+  arrivedSceneAt?: number;
+  arrivedHospitalAt?: number;
 }
 
 export interface Unit {

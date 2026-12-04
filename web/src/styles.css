@@ -123,37 +123,52 @@ textarea::placeholder { color: var(--muted); }
 .inc-card.on_scene { box-shadow: inset 3px 0 0 var(--crit); }
 .inc-card.transporting { box-shadow: inset 3px 0 0 var(--transit); }
 .inc-card.handed_over { box-shadow: inset 3px 0 0 var(--ok); opacity: .72; }
+.inc-card.handed_over.focused { opacity: 1; }
 .inc-card.focused { border-color: var(--line2); background: var(--raised); }
-.inc-head { display: flex; gap: 10px; }
-.inc-main { flex: 1; min-width: 0; }
-.inc-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.inc-id { font-weight: 700; font-size: 14px; }
-.sev { font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: var(--r-s); background: var(--raised); color: var(--text2); line-height: 17px; }
-.sev5, .sev4 { background: var(--crit-soft); color: var(--crit); }
-.inc-sum { font-weight: 600; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.inc-loc { color: var(--muted); font-size: 12px; }
-.phase { display: inline-block; margin-top: 4px; font-size: 11.5px; font-weight: 600; color: var(--accent); }
-.ph-on_scene { color: var(--crit); } .ph-transporting { color: var(--transit); } .ph-handed_over { color: var(--ok); }
-.inc-route { margin-top: 8px; display: grid; gap: 2px; font-size: 12px; color: var(--text2); }
-.inc-route .k { display: inline-block; width: 74px; color: var(--muted); }
-.inc-route em { color: var(--muted); font-style: normal; font-size: 11px; }
+.inc-card.compact { padding: 8px 10px; }
+.inc-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.inc-id { font-weight: 700; font-size: 14px; flex: none; }
+.inc-tags { margin-left: auto; display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+/* Severity in words; the two most serious levels in red. */
+.sev { flex: none; font-size: 10.5px; font-weight: 600; padding: 0 6px; border-radius: var(--r-s); background: var(--raised); color: var(--text2); line-height: 18px; }
+.sev.s5, .sev.s4 { background: var(--crit-soft); color: var(--crit); }
+.sev.s3 { background: var(--accent-soft); color: var(--accent); }
+.inc-sum { font-weight: 600; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.inc-sum.full { margin-top: 4px; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.35; }
+.inc-loc { color: var(--muted); font-size: 12px; margin-top: 1px; }
+/* What is happening now, coloured like the ambulance on the map. */
+.inc-now { margin-top: 8px; font-size: 12.5px; font-weight: 600; color: var(--accent); }
+.compact .inc-now { margin-top: 3px; font-size: 12px; }
+.st-on_scene { color: var(--crit); } .st-transporting { color: var(--transit); } .st-handed_over { color: var(--ok); }
+.st-queued { color: var(--text); } .st-failed { color: var(--crit); } .st-planning { color: var(--muted); }
+.inc-now.late { color: var(--crit); }
+.inc-note { margin-top: 4px; font-size: 12px; color: var(--text2); }
+/* The journey on the 60-minute golden-hour scale. */
+.journey { position: relative; height: 8px; margin-top: 6px; border-radius: 4px; background: var(--raised); overflow: hidden; }
+.journey.thin { height: 4px; margin-top: 5px; }
+.journey i { position: absolute; top: 0; bottom: 0; }
+.journey i.plan { opacity: .3; }
+.journey .gh-mark { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text); }
+.j-wait { background: var(--busy); color: var(--text2); }
+.j-scene { background: var(--accent); color: var(--accent); }
+.j-on { background: var(--crit); color: var(--crit); }
+.j-hosp { background: var(--transit); color: var(--transit); }
+.j-legend b { background: none; font-weight: 600; }
+.j-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.j-row .journey { flex: 1; margin-top: 0; }
+.j-total { flex: none; font-size: 11.5px; font-weight: 600; font-family: var(--mono); }
+.j-meta { margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+.inc-facts { margin-top: 8px; display: grid; gap: 2px; font-size: 12px; color: var(--text2); }
+.inc-facts > div:not(.card-links) { display: grid; grid-template-columns: 72px minmax(0, 1fr); }
+.inc-facts .k { color: var(--muted); }
+.inc-facts b.green { color: var(--ok); }
 .ok { color: var(--ok); } .bad { color: var(--crit); }
 .steps { margin: 8px 0 0; padding-left: 0; list-style: none; display: grid; gap: 5px; border-top: 1px solid var(--line); padding-top: 8px; }
 .steps li { font-size: 12px; }
 .steps .ms { color: var(--muted); font-size: 11px; margin-left: 4px; font-family: var(--mono); }
 .steps .detail { color: var(--muted); font-size: 11px; margin: 1px 0 0 4px; }
 .steps .alts { color: var(--muted); font-size: 11px; }
-
-.clock { position: relative; width: 58px; height: 58px; flex: none; }
-.clock svg { transform: rotate(-90deg); width: 100%; height: 100%; }
-.clock circle { fill: none; stroke-width: 5; }
-.clock-bg { stroke: var(--raised); }
-.clock-proj { stroke: rgb(217 164 65 / .28); }
-.clock-used { stroke: var(--accent); stroke-linecap: round; transition: stroke-dasharray .4s linear; }
-.clock-used.done { stroke: var(--ok); }
-.clock-txt { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1; }
-.clock-txt b { font-size: 16px; font-weight: 600; }
-.clock-txt span { font-size: 8.5px; color: var(--muted); }
+.steps .steps-title { font-size: 11.5px; font-weight: 600; color: var(--muted); }
 
 /* hospital board */
 .hosp-card { padding: 8px 10px; }
@@ -250,7 +265,6 @@ textarea::placeholder { color: var(--muted); }
 
 /* Node.js traffic system: green-corridor signals, KPI */
 .kpis .kpi-green b { color: var(--ok); }
-.inc-route b.green { color: var(--ok); }
 .lg.sg { background: var(--ok); outline: 2px solid rgb(95 165 114 / .35); }
 .sig-icon { background: none; border: none; }
 .tl { width: 12px; height: 28px; padding: 2px 0; border-radius: var(--r-s); background: var(--bg); border: 1px solid var(--line2);
@@ -267,8 +281,6 @@ textarea::placeholder { color: var(--muted); }
 .kpis .kpi-wait span { color: var(--text2); }
 .inc-card.queued { box-shadow: inset 3px 0 0 var(--busy); border-style: dashed; }
 .inc-card.failed { box-shadow: inset 3px 0 0 var(--faint); }
-.ph-queued { color: var(--text2); } .ph-failed { color: var(--muted); }
-.queued-note { color: var(--text2); }
 .card-links { margin-top: 3px; }
 .card-links a { color: var(--text2); font-size: 11.5px; text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 2px; }
 .card-links a:hover { color: var(--text); text-decoration-color: var(--muted); }
