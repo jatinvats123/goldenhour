@@ -1,9 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import MapView from "./MapView";
 import { command, hospitals as hospitalApi, onBrowserCall, traffic } from "./graft";
 import { renderSVG } from "uqr";
 import { startRecording, type Recorder } from "./recorder";
 import type { Hospital, Incident, Signal, Snapshot, TraceEntry, TrafficStats } from "./types";
+
+// The 3D map loads only in the control room (the phone pages never download it).
+const MapView3D = lazy(() => import("./MapView3D"));
+
+// If the 3D map throws while drawing, fall back to the flat map instead of a blank screen.
+class MapGuard extends Component<{ onFail: (why: string) => void; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch(err: unknown) { this.props.onFail(err instanceof Error ? err.message : "the 3D map stopped"); }
+  render() { return this.state.failed ? null : this.props.children; }
+}
 
 const SAMPLES: { label: string; text: string }[] = [
   { label: "Bus crash · Hinglish", text: "Bhaiya jaldi aao! Sector 62 metro ke paas bus palat gayi hai, 6 log ghayal hain, ek aadmi behosh hai aur sar se bahut khoon beh raha hai." },
@@ -263,6 +274,10 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [mapMode, setMapMode] = useState<"3d" | "2d">(() => (localStorage.getItem("gh-map") === "2d" ? "2d" : "3d"));
+  const [map3dError, setMap3dError] = useState("");
+  const chooseMap = (m: "3d" | "2d") => { setMapMode(m); localStorage.setItem("gh-map", m); if (m === "3d") setMap3dError(""); };
+  const on3dFail = useCallback((why: string) => { setMap3dError(why); setMapMode("2d"); }, []);
   const [showPolls, setShowPolls] = useState(false);
   const [connected, setConnected] = useState(false);
   const [phones, setPhones] = useState(false);
@@ -549,8 +564,18 @@ export default function App() {
           </div>
         </aside>
         <section className="center">
-          <MapView units={snap?.units ?? []} incidents={incidents} hospitals={board} focusId={focusId}
-            signals={signals} activeSignals={activeSignals} onMapDispatch={mapDispatch} />
+          {mapMode === "3d"
+            ? <MapGuard onFail={on3dFail}><Suspense fallback={<div className="map" />}>
+                <MapView3D units={snap?.units ?? []} incidents={incidents} hospitals={board} focusId={focusId}
+                  signals={signals} activeSignals={activeSignals} onMapDispatch={mapDispatch} onFail={on3dFail} />
+              </Suspense></MapGuard>
+            : <MapView units={snap?.units ?? []} incidents={incidents} hospitals={board} focusId={focusId}
+                signals={signals} activeSignals={activeSignals} onMapDispatch={mapDispatch} />}
+          <div className="map-mode" role="group" aria-label="Map view">
+            <button className={mapMode === "2d" ? "on" : ""} onClick={() => chooseMap("2d")}>2D</button>
+            <button className={mapMode === "3d" ? "on" : ""} onClick={() => chooseMap("3d")}>3D</button>
+          </div>
+          {map3dError && mapMode === "2d" && <div className="map-note">3D map unavailable ({map3dError}). Showing the flat map.</div>}
           <div className="legend">
             <span><i className="lg av" />free</span><span><i className="lg er" />to scene</span><span><i className="lg os" />on scene</span>
             <span><i className="lg tr" />to hospital</span><span><i className="lg sg" />signal held green</span>

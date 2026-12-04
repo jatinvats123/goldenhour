@@ -13,8 +13,10 @@
     "@graft/nuget-hospitalnetwork": "file:grafts/graft-nuget-hospitalnetwork-1.1.0.tgz",
     "@graft/pypi-goldenhour-command": "file:grafts/graft-pypi-goldenhour-command-1.2.0.tgz",
     "leaflet": "^1.9.4",
+    "maplibre-gl": "6.20.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "three": "0.187.0",
     "uqr": "0.1.3"
   },
   "devDependencies": {

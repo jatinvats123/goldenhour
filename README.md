@@ -29,6 +29,7 @@ It also handles:
 
 - **Festival-night rush**: 20 calls in 20 seconds, more than there are ambulances. Calls queue, and the most severe call gets the next free unit.
 - **Hospital → 108 transfers**: the C# hospital system books an ALS transfer by calling the Python engine through its generated NuGet package.
+- **3D control-room map**: real Noida streets and buildings in 3D, ambulances that drive along their real routes with lights flashing, and hospitals drawn as buildings. Click an ambulance to follow it to the hospital with a chase camera. The **2D** button switches back to the flat map, and the control room falls back to it by itself if the 3D map cannot load. Phone pages stay flat.
 
 ## Architecture
 
@@ -184,4 +185,6 @@ scripts/                     fetch-grafts.ps1 (and its NuGet helper)
 ## Credits and licences
 
 - Road network © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, available under the Open Database Licence (ODbL). Map tiles © OpenStreetMap, used under the [tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
+- 3D map: [MapLibre GL JS](https://maplibre.org) (BSD-3-Clause) with vector tiles from [OpenFreeMap](https://openfreemap.org) (© OpenMapTiles, data © OpenStreetMap contributors); 3D ambulances drawn with [three.js](https://threejs.org) (MIT). Many Noida buildings have no height in OpenStreetMap, so the map gives those an estimated 9–25 m.
+- Ambulance 3D model: "Ambulance" by Poly by Google, [CC-BY 3.0](https://creativecommons.org/licenses/by/3.0/), via [Poly Pizza](https://poly.pizza/m/8NOFImgkI5N) (`web/public/models/ambulance.glb`, unmodified).
 - Call understanding by Google Gemini. Inter-system calls by [Graftcode](https://graftcode.com).

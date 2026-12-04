@@ -333,3 +333,34 @@ body.phone-body { overflow: auto; font-size: 15px; }
 .phones code { color: var(--gold); }
 .runtimes a.vision { display: inline-flex; align-items: center; gap: 4px; text-decoration: none; color: inherit; border-radius: 5px; }
 .runtimes a.vision:hover .rt { box-shadow: 0 0 0 2px currentColor; }
+
+/* 3D map (MapLibre + three.js) */
+/* MapLibre's own stylesheet sets .maplibregl-map to position: relative, which would collapse the map to 0 px. */
+.center .map.map3d { position: absolute; inset: 0; }
+.map3d .maplibregl-canvas { outline: none; }
+.map-mode { position: absolute; top: 12px; right: 12px; z-index: 600; display: flex; border: 1px solid #3a4656; border-radius: 8px; overflow: hidden; background: #0b1017e6; }
+.map-mode button { background: transparent; color: #95a3b4; border: 0; padding: 6px 13px; font-weight: 800; font-size: 12px; cursor: pointer; }
+.map-mode button.on { background: var(--gold); color: #1a1300; }
+.map-note { position: absolute; top: 52px; right: 12px; z-index: 600; background: #0b1017e6; color: #fbbf24; border: 1px solid #3a4656; border-radius: 8px; padding: 6px 10px; font-size: 12px; max-width: 320px; }
+.tag3d { background: #0f141be6; color: #e8edf2; border: 1.5px solid #94a3b8; border-radius: 11px; padding: 2px 8px; font-weight: 800; font-size: 11px; white-space: nowrap; cursor: pointer; }
+.hosp3d { display: flex; align-items: center; gap: 5px; background: #0f141bee; color: #e8edf2; border: 1.5px solid var(--gold); border-radius: 7px; padding: 3px 8px; font-weight: 700; font-size: 11px; white-space: nowrap; }
+.hosp3d b { color: #ef4444; font-size: 14px; line-height: 1; }
+.hosp3d i { font-style: normal; font-weight: 800; color: #22c55e; }
+.hosp3d i.low { color: #f59e0b; }
+.hosp3d i.full { color: #ef4444; }
+.inc3d { width: 24px; height: 24px; }
+.follow-card { position: absolute; left: 12px; top: 12px; z-index: 600; background: #0f141bf2; color: var(--text); border: 1px solid #263140; border-left: 4px solid #22d3ee; border-radius: 10px; padding: 11px 15px; min-width: 280px; font-size: 13px; line-height: 1.55; }
+.follow-card .fc-title { font-weight: 800; font-size: 15px; }
+.follow-card .fc-title span { font-size: 11px; color: var(--muted); margin-left: 4px; }
+.follow-card .fc-muted { color: var(--muted); }
+.follow-card .fc-green { color: #22c55e; }
+.follow-card button { margin-top: 8px; background: var(--gold); color: #1a1300; border: 0; border-radius: 6px; padding: 5px 13px; font-weight: 800; cursor: pointer; }
+.map3d-hint { position: absolute; left: 12px; top: 12px; z-index: 500; background: #0b1017d9; color: #c5ceda; padding: 5px 12px; border-radius: 14px; font-size: 12px; pointer-events: none; }
+.gh-pop .maplibregl-popup-content { background: #0f172a; color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; }
+.gh-pop .maplibregl-popup-tip { border-top-color: #0f172a !important; border-bottom-color: #0f172a !important; }
+.gh-pop .maplibregl-popup-close-button { color: var(--muted); }
+.map3d .maplibregl-ctrl-attrib { background: #0b1017cc; color: #64748b; font-size: 9px; }
+.map3d .maplibregl-ctrl-attrib a { color: #94a3b8; }
+.map3d .maplibregl-ctrl-group { background: #0f141b; }
+.map3d .maplibregl-ctrl-group button + button { border-top-color: #263140; }
+.map3d .maplibregl-ctrl button .maplibregl-ctrl-icon { filter: invert(0.85); }
