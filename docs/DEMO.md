@@ -5,7 +5,7 @@
 1. Laptop on power, Do Not Disturb on, browser zoom 100%, projector at 1920×1080 if possible.
 2. `docker compose up -d`, wait about 30 s. The command engine's log shows `[warm start] ... in step`:
    `docker logs goldenhour-command-1 2>&1 | Select-String "warm start"`
-3. `npm --prefix web run dev` and open http://localhost:5173. Check that **LIVE** and all four runtime badges (Java, .NET, Python, Node.js) show version numbers.
+3. `npm --prefix web run dev` and open http://localhost:5173. Check that **LIVE** and all four runtime badges (Java, .NET, Python, Node.js) show version numbers, and **Routing · Py** says `own service`.
 4. Phones: `npm --prefix web run build`, then `docker compose --profile tunnel up -d`. Click **Judges' phones**, open the link on your own phone, and send one test call.
 5. Claude Desktop: open a new chat and check that the **goldenhour** tools are listed (ask it *"What's the current situation?"*).
 6. Click **● Speak** once so the browser asks for the microphone, and allow it.
@@ -29,6 +29,23 @@
 
 If time is short, skip the transfer. If a judge asks how it works, open a badge's Vision page (http://localhost:7302/GV).
 
+## Q&A: "monolith or microservices?" (about 1 minute, rehearse it once)
+
+Road routing runs either inside the engine's process or as its own service. One setting picks which, with zero code change.
+
+1. Point at **Routing · Py · own service** in the header. In the call log, *Python → Routing* rows are calls to another container.
+2. In a terminal (takes about 20 s; it starts a new shift):
+   ```powershell
+   $env:ROUTING_HOST = "inmemory"; docker compose up -d --no-deps command
+   docker compose stop routing
+   ```
+3. The badge now says **in-process**. Click **Cardiac · 62 yr old** → **Dispatch**: same ambulance and route logic, with routing's own container stopped.
+4. Say: "Same code, same calls. Graftcode decides at start whether the call stays in this process or goes over the network. We keep it separate in production so routing can scale on its own."
+5. Back to normal:
+   ```powershell
+   Remove-Item Env:ROUTING_HOST; docker compose up -d routing command
+   ```
+
 ## If something fails
 
 | Problem | Do this |
@@ -39,7 +56,7 @@ If time is short, skip the transfer. If a judge asks how it works, open a badge'
 | Venue Wi-Fi down | Use a phone hotspot. Without internet the phones, Gemini and map tiles stop; typed calls still work (rules), and the road overlay still draws. |
 | Tunnel link does not open | `docker compose --profile tunnel restart tunnel` (gives a new link; reopen the panel). Otherwise skip the phones part. |
 | Claude Desktop tools missing | Restart Claude Desktop; check `http://localhost:7302/mcp` is up. Otherwise skip the agent part. |
-| A system shows `offline` | `docker compose restart <dispatch/hospital/traffic/command>`; the engine re-syncs the others on start. |
+| A system shows `offline` | `docker compose restart <dispatch/hospital/traffic/routing/command>`; the engine re-syncs the others on start. |
 | Everything fails | Play the backup recording (below). |
 
 ## Backup recording

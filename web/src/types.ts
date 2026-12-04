@@ -116,6 +116,14 @@ export interface CallState {
   voice?: boolean;
 }
 
+/** Where road routing runs: inside the engine's own process, or as its own service (ROUTING_HOST). */
+export interface RoutingWhere {
+  mode: "in-process" | "service" | "offline";
+  host: string;
+  python?: string;
+  pid?: number;
+}
+
 export interface Snapshot {
   now: number;
   simSpeed: number;
@@ -123,7 +131,7 @@ export interface Snapshot {
   units: Unit[];
   trace: TraceEntry[];
   stats: Record<string, { calls: number; avgMs: number }>;
-  runtimes: { python: string; java: string; dotnet: string; node?: string };
+  runtimes: { python: string; java: string; dotnet: string; node?: string; routing?: RoutingWhere };
   parser: { last: string; error: string };
   calls: CallState[];
   festival?: boolean;

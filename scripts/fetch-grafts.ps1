@@ -20,10 +20,11 @@ $ErrorActionPreference = "Continue"   # native tools write progress to stderr; e
 $root = Split-Path -Parent $PSScriptRoot
 
 # Which Graft each system uses, and where the repository keeps it.
-$pipGrafts   = @("graft-maven-dispatch108==1.0.0", "graft-nuget-hospitalnetwork==1.1.0", "graft-npm-traffic-signals==1.1.0")
+$pipGrafts   = @("graft-maven-dispatch108==1.0.0", "graft-nuget-hospitalnetwork==1.1.0", "graft-npm-traffic-signals==1.1.0",
+               "graft-pypi-goldenhour-routing==1.0.0")
 $npmGrafts   = @("@graft/pypi-goldenhour-command@1.2.0", "@graft/nuget-hospitalnetwork@1.1.0", "@graft/npm-traffic-signals@1.1.0")
 $nugetGrafts = @(@{ Id = "graft.pypi.goldenhour-command"; Version = "1.2.0" })
-$pipDir   = Join-Path $root "services\command-python\grafts"          # Python engine -> Java, .NET, Node.js
+$pipDir   = Join-Path $root "services\command-python\grafts"          # Python engine -> Java, .NET, Node.js, road routing
 $npmDir   = Join-Path $root "web\grafts"                              # browser -> Python, .NET, Node.js
 $nugetDir = Join-Path $root "services\hospital-dotnet\HospitalNetwork\grafts"   # .NET -> Python
 

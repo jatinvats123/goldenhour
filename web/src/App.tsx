@@ -3,7 +3,7 @@ import MapView from "./MapView";
 import { command, hospitals as hospitalApi, onBrowserCall, traffic } from "./graft";
 import { renderSVG } from "uqr";
 import { startRecording, type Recorder } from "./recorder";
-import type { Hospital, Incident, Signal, Snapshot, TraceEntry, TrafficStats } from "./types";
+import type { Hospital, Incident, RoutingWhere, Signal, Snapshot, TraceEntry, TrafficStats } from "./types";
 
 // The 3D map loads only in the control room (the phone pages never download it).
 const MapView3D = lazy(() => import("./MapView3D"));
@@ -31,12 +31,13 @@ const RUNTIME: Record<string, { label: string; cls: string }> = {
   dotnet: { label: ".NET", cls: "rt-net" },
   gemini: { label: "Gemini", cls: "rt-gem" },
   node: { label: "Node.js", cls: "rt-node" },
+  routing: { label: "Routing · Py", cls: "rt-route" },
   agent: { label: "AI agent · MCP", cls: "rt-agent" },
   festival: { label: "Festival calls", cls: "rt-fest" },
 };
 
 // Each gateway's Graftcode Vision page (its http port, see docker-compose.yml).
-const VISION_PORT = { java: 7102, dotnet: 7202, python: 7302, node: 7402 } as const;
+const VISION_PORT = { java: 7102, dotnet: 7202, python: 7302, node: 7402, routing: 7502 } as const;
 
 const PHASE_LABEL: Record<string, string> = {
   QUEUED: "Waiting for a free ambulance", EN_ROUTE: "Ambulance en route", ON_SCENE: "Stabilising on scene",
@@ -61,6 +62,24 @@ function version(info?: string) {
 function Badge({ rt }: { rt: string }) {
   const r = RUNTIME[rt] ?? { label: rt, cls: "" };
   return <span className={`rt ${r.cls}`}>{r.label}</span>;
+}
+
+/** Road routing: the same Python module either inside the engine's process or as its own service. Which one is
+ *  a single setting (ROUTING_HOST), read when the engine starts; no code changes between the two. */
+function RoutingBadge({ where }: { where?: RoutingWhere }) {
+  const mode = where?.mode ?? "offline";
+  const inside = mode === "in-process";
+  const tip = inside
+    ? "Road routing runs inside the engine's own Python process (ROUTING_HOST=inmemory): one program, no network hop. Same code, same calls."
+    : mode === "service"
+      ? `Road routing runs as its own service (ROUTING_HOST=${where?.host}): its own gateway and container. Same code, same calls.`
+      : "Road routing is not answering";
+  return (
+    <a className="vision" href={`http://localhost:${inside ? VISION_PORT.python : VISION_PORT.routing}/GV`} target="_blank"
+      rel="noreferrer" title={tip}>
+      <Badge rt="routing" /><small className={`route-mode ${mode}`}>{inside ? "in-process" : mode === "service" ? "own service" : "offline"}</small>
+    </a>
+  );
 }
 
 function Clock({ inc }: { inc: Incident }) {
@@ -208,7 +227,7 @@ function TracePanel({ trace, stats, showPolls, setShowPolls }: {
   return (
     <div className="trace">
       <div className="trace-head">
-        <div className="panel-title">Live Graftcode calls <span className="sub">every arrow below crosses a language boundary · no REST, no DTOs, no API clients</span></div>
+        <div className="panel-title">Live Graftcode calls <span className="sub">every arrow is a direct method call into another system, most across languages · no REST, no DTOs, no API clients</span></div>
         <div className="pairs">
           {[...pairs, ...inbound].map(([k, v]) => {
             const [a, b] = k.split("->");
@@ -503,6 +522,7 @@ export default function App() {
                 <Badge rt={rt} /><small>{version(snap.runtimes[rt])}</small>
               </a>
             ))}
+            <RoutingBadge where={snap.runtimes.routing} />
             <Badge rt="browser" />
           </>}
         </div>

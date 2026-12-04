@@ -30,7 +30,15 @@ services:
     env_file: .env
     ports: ["127.0.0.1:7401:80", "127.0.0.1:7402:81"]
 
-  command:             # GoldenHour Command Engine - Python 3.12 (Gemini, routing, triage)
+  routing:             # Road routing - Python 3.12 (OpenStreetMap road network, shortest driving times)
+    build:             # Its own service by default. With ROUTING_HOST=inmemory the command engine loads the
+      context: .       # same module inside its own process instead (monolith); this container is then unused.
+      dockerfile: services/routing-python/Dockerfile
+    image: goldenhour/routing-python
+    env_file: .env
+    ports: ["127.0.0.1:7501:80", "127.0.0.1:7502:81"]
+
+  command:             # GoldenHour Command Engine - Python 3.12 (Gemini, triage, coordination)
     build:
       context: .
       dockerfile: services/command-python/Dockerfile
@@ -40,8 +48,12 @@ services:
       DISPATCH_HOST: ws://dispatch:80/ws
       HOSPITAL_HOST: ws://hospital:80/ws
       TRAFFIC_HOST: ws://traffic:80/ws
+      # Where road routing runs. One setting, no code change:
+      #   ws://routing:80/ws  its own service (the routing container), the default
+      #   inmemory            inside this engine's own process, like one program
+      ROUTING_HOST: ${ROUTING_HOST:-ws://routing:80/ws}
     ports: ["127.0.0.1:7301:80", "127.0.0.1:7302:81"]
-    depends_on: [dispatch, hospital, traffic]
+    depends_on: [dispatch, hospital, traffic, routing]
 
   # ---- Judges' phones (optional): docker compose --profile tunnel up -d -------------------------------
   # Build the web app first (npm --prefix web run build). "web" serves that build and forwards one

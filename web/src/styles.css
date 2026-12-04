@@ -364,3 +364,10 @@ body.phone-body { overflow: auto; font-size: 15px; }
 .map3d .maplibregl-ctrl-group { background: #0f141b; }
 .map3d .maplibregl-ctrl-group button + button { border-top-color: #263140; }
 .map3d .maplibregl-ctrl button .maplibregl-ctrl-icon { filter: invert(0.85); }
+
+/* Road routing: in the engine's process or its own service (ROUTING_HOST) */
+.rt-route { color: var(--cyan); background: #22d3ee14; }
+.runtimes small.route-mode { font-weight: 600; }
+.runtimes small.route-mode.in-process { color: var(--green); }
+.runtimes small.route-mode.service { color: var(--cyan); }
+.runtimes small.route-mode.offline { color: var(--red); }

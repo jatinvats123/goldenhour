@@ -5,6 +5,8 @@ Coordinates a road emergency across systems that were never built to talk to eac
   * District Hospital Network - C#/.NET  (ICU beds, blood, transfers) -> called through a generated Python Graft,
                                           and it calls back into this module through its own NuGet Graft
   * Traffic signal controller - Node.js  (green corridors)          -> called through a generated Python Graft
+  * Road routing              - Python   (OpenStreetMap roads)      -> called through a generated Python Graft,
+                                          in this process or as its own service (ROUTING_HOST, no code change)
   * Gemini                    - understands the caller's words or voice (English / Hindi / Hinglish)
 
 Graftcode Gateway hosts this module. Every public static method is therefore:
@@ -14,7 +16,6 @@ Graftcode Gateway hosts this module. Every public static method is therefore:
 from __future__ import annotations
 
 import base64
-import heapq
 import json
 import math
 import os
@@ -22,6 +23,7 @@ import platform
 import random
 import re
 import secrets
+import socket
 import threading
 import time
 from collections import deque
@@ -115,77 +117,50 @@ def _traffic():
 
 
 # ----------------------------------------------------------------------------------------------
-# Road network (OpenStreetMap, Noida main roads) + Dijkstra.
+# Road routing (OpenStreetMap roads, shortest driving times): its own Python module, services/routing-python.
+# Where it runs is one setting, ROUTING_HOST, read by its Graft. "inmemory" loads it inside this process, so
+# the engine and routing are one program (a monolith); a ws:// URL calls its own gateway, a separate service.
+# Every call below is the same in both cases.
 # ----------------------------------------------------------------------------------------------
-class _Roads:
-    def __init__(self, path: str):
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        self.nodes = data["nodes"]
-        self.edges = data["edges"]
-        n = len(self.nodes)
-        self.fwd = [[] for _ in range(n)]
-        self.rev = [[] for _ in range(n)]
-        for i, (u, v, length, speed, _pts, _name) in enumerate(self.edges):
-            secs = length / (speed / 3.6)
-            self.fwd[u].append((v, secs, i))
-            self.rev[v].append((u, secs, i))
-
-    def nearest(self, lat: float, lon: float) -> int:
-        best, best_d = 0, 1e18
-        k = math.cos(math.radians(lat))
-        for i, (y, x) in enumerate(self.nodes):
-            d = (y - lat) ** 2 + ((x - lon) * k) ** 2
-            if d < best_d:
-                best, best_d = i, d
-        return best
-
-    def dijkstra(self, src: int, reverse: bool = False):
-        adj = self.rev if reverse else self.fwd
-        dist = {src: 0.0}
-        prev: dict = {}
-        heap = [(0.0, src)]
-        while heap:
-            d, u = heapq.heappop(heap)
-            if d > dist.get(u, 1e18):
-                continue
-            for v, w, ei in adj[u]:
-                nd = d + w
-                if nd < dist.get(v, 1e18):
-                    dist[v] = nd
-                    prev[v] = (u, ei)
-                    heapq.heappush(heap, (nd, v))
-        return dist, prev
-
-    def path_coords(self, prev: dict, src: int, dst: int, reverse: bool = False) -> list:
-        """Coordinates from src to dst. With reverse=True the tree was grown backwards from src."""
-        chain = []
-        cur = dst
-        while cur != src and cur in prev:
-            u, ei = prev[cur]
-            chain.append(ei)
-            cur = u
-        if cur != src:
-            return []
-        if not reverse:
-            chain.reverse()
-        coords: list = []
-        for ei in chain:
-            u, v, _l, _s, pts, _n = self.edges[ei]
-            seg = [self.nodes[u]] + pts + [self.nodes[v]]
-            if coords and coords[-1] == seg[0]:
-                seg = seg[1:]
-            coords.extend(seg)
-        return coords
+ROUTING_HOST = os.environ.get("ROUTING_HOST", "ws://localhost:7501/ws").strip()
 
 
-_ROADS: list = []
+def _router():
+    if "routing" not in _GRAFTS:
+        from graft_pypi_goldenhour_routing.graft_config import GraftConfig
+
+        GraftConfig.host = ROUTING_HOST
+        GraftConfig.module = os.environ.get("ROUTING_MODULE", "/usr/app/goldenhour-routing")  # used only in-process
+        from graft_pypi_goldenhour_routing.roadrouter import RoadRouter
+
+        _GRAFTS["routing"] = RoadRouter
+    return _GRAFTS["routing"]
 
 
-def _roads() -> _Roads:
-    if not _ROADS:
-        _ROADS.append(_Roads(os.environ.get("ROADS_PATH", "/usr/app/data/noida_roads.json")))
-    return _ROADS[0]
+def _snap(lat: float, lon: float) -> list:
+    """The road junction nearest to a point, [lat, lon]."""
+    return json.loads(_call("routing", "RoadRouter.snap", _router().snap, float(lat), float(lon),
+                            detail="scene to the nearest road junction"))
+
+
+def _drive_seconds(lat: float, lon: float, places: list, to_point: bool, why: str) -> dict:
+    """Free-flow driving seconds between a point and each place ({id, lat, lon}); None if unreachable."""
+    return json.loads(_call("routing", "RoadRouter.drive_times", _router().drive_times, float(lat), float(lon),
+                            json.dumps(places), to_point, detail=why))
+
+
+def _road_route(a, b, why: str) -> list:
+    """The fastest route on the roads from a to b, as [[lat, lon], ...]."""
+    return json.loads(_call("routing", "RoadRouter.route", _router().route, float(a[0]), float(a[1]),
+                            float(b[0]), float(b[1]), detail=why))["route"]
+
+
+def _routing_where() -> dict:
+    """Whether routing really runs inside this process: its host name and process id against ours."""
+    info = json.loads(_call("routing", "RoadRouter.runtime_info", _router().runtime_info, kind="poll"))
+    inside = info.get("host") == socket.gethostname() and info.get("pid") == os.getpid()
+    return {"mode": "in-process" if inside else "service", "python": info.get("python", ""),
+            "pid": info.get("pid"), "host": "inmemory" if ROUTING_HOST.lower() == "inmemory" else ROUTING_HOST}
 
 
 def _haversine_km(a, b) -> float:
@@ -586,9 +561,7 @@ def _timed(fn, *args):
 
 
 def _new_incident(info: dict, source: str, raw_text: str) -> dict:
-    roads = _roads()
-    scene_node = roads.nearest(float(info["lat"]), float(info["lon"]))
-    scene_pt = roads.nodes[scene_node]
+    scene_pt = _snap(info["lat"], info["lon"])
     severity = max(1, min(5, int(info.get("severity", 3))))
     return {"id": _new_incident_id(), "source": source, "callText": raw_text, "createdAt": time.time(),
             "category": info.get("category", "trauma"), "severity": severity,
@@ -600,7 +573,7 @@ def _new_incident(info: dict, source: str, raw_text: str) -> dict:
             "lat": scene_pt[0], "lon": scene_pt[1], "phase": "PLANNING", "steps": [], "routeToScene": [],
             "routeToHospital": [], "unitId": "", "unitLevel": "", "ticket": "", "hospitalId": "",
             "hospitalName": "", "trackToken": secrets.token_urlsafe(6),
-            "_sceneNode": scene_node, "_needsAls": bool(info.get("needs_als")) or severity >= 4}
+            "_needsAls": bool(info.get("needs_als")) or severity >= 4}
 
 
 def _plan_and_dispatch(info: dict, source: str, raw_text: str = "", exclude_hospital: str = "") -> dict:
@@ -626,16 +599,10 @@ def _candidates(D, scene_pt, level: str, why: str) -> list:
         raise
 
 
-def _round_route(coords: list) -> list:
-    return [[round(a, 5), round(b, 5)] for a, b in coords]
-
-
 def _plan(inc: dict) -> dict:
-    roads = _roads()
     D = _dispatch()
     H = _hospitals()
     inc_id = inc["id"]
-    scene_node = inc["_sceneNode"]
     scene_pt = (inc["lat"], inc["lon"])
     category = inc["category"]
     severity = inc["severity"]
@@ -660,20 +627,21 @@ def _plan(inc: dict) -> dict:
               0.0, "the most severe waiting call is dispatched first")
     cand = [{"unitId": u.get_unit_id(), "lat": u.get_lat(), "lon": u.get_lon(), "level": u.get_level()}
             for u in units]
-    rev_dist, rev_prev = roads.dijkstra(scene_node, reverse=True)
+    to_scene = _drive_seconds(scene_pt[0], scene_pt[1],
+                              [{"id": c["unitId"], "lat": c["lat"], "lon": c["lon"]} for c in cand], True,
+                              f"road time from {len(cand)} units to the scene")
     best = None
     for c in cand:
-        node = roads.nearest(c["lat"], c["lon"])
-        secs = rev_dist.get(node)
+        secs = to_scene.get(c["unitId"])
         if secs is None:
             continue
         eta = TURNOUT_MINUTES + secs * TRAFFIC_FACTOR / 60.0
         if best is None or eta < best[1]:
-            best = (c, eta, node)
+            best = (c, eta)
     if best is None:
         raise RuntimeError("No ambulance can reach the scene by road")
-    unit, eta_scene, unit_node = best
-    route_scene = _round_route(roads.path_coords(rev_prev, scene_node, unit_node, reverse=True))
+    unit, eta_scene = best
+    route_scene = _road_route((unit["lat"], unit["lon"]), scene_pt, f"{unit['unitId']} to the scene")
     _step(inc, f"Ambulance {unit['unitId']} ({unit['level']}) chosen, ETA {eta_scene:.0f} min", "java",
           (time.perf_counter() - t0) * 1000, f"{len(cand)} candidates from 108 Dispatch, ranked by road time")
 
@@ -695,7 +663,9 @@ def _plan(inc: dict) -> dict:
         raise RuntimeError("No hospital bed free in the district")
     hosp = [{"id": o.hospital_id, "name": o.hospital_name, "lat": o.lat, "lon": o.lon, "icu": o.icu_free,
              "blood": o.blood_units, "level": o.trauma_level} for o in offers]
-    fwd_dist, fwd_prev = roads.dijkstra(scene_node)
+    from_scene = _drive_seconds(scene_pt[0], scene_pt[1],
+                                [{"id": h["id"], "lat": h["lat"], "lon": h["lon"]} for h in hosp], False,
+                                f"road time from the scene to {len(hosp)} hospitals")
     # Patients already heading to each emergency department. Every one adds minutes to that hospital's
     # score (fewer for critical patients), so a surge spreads out instead of swamping the nearest ED.
     load: dict = {}
@@ -704,8 +674,7 @@ def _plan(inc: dict) -> dict:
             load[other["hospitalId"]] = load.get(other["hospitalId"], 0) + 1
     ranked = []
     for h in hosp:
-        node = roads.nearest(h["lat"], h["lon"])
-        secs = fwd_dist.get(node)
+        secs = from_scene.get(h["id"])
         if secs is None:
             continue
         eta = secs * TRAFFIC_FACTOR / 60.0
@@ -713,13 +682,13 @@ def _plan(inc: dict) -> dict:
         score += load.get(h["id"], 0) * (4 if severity >= 4 else 6)
         if inc["bloodGroup"] != "unknown" and h["blood"] < 2:
             score += 5
-        ranked.append((score, eta, node, h))
+        ranked.append((score, eta, h))
     if not ranked:
         raise RuntimeError("No hospital reachable by road")
     ranked.sort(key=lambda r: r[0])
-    _score, eta_hosp, hosp_node, h = ranked[0]
-    route_hosp = _round_route(roads.path_coords(fwd_prev, scene_node, hosp_node))
-    alternatives = [{"name": r[3]["name"], "eta": round(r[1], 1), "icu": r[3]["icu"]} for r in ranked[1:4]]
+    _score, eta_hosp, h = ranked[0]
+    route_hosp = _road_route(scene_pt, (h["lat"], h["lon"]), f"scene to {h['name']}")
+    alternatives = [{"name": r[2]["name"], "eta": round(r[1], 1), "icu": r[2]["icu"]} for r in ranked[1:4]]
     _step(inc, f"{h['name']} selected, transport {eta_hosp:.0f} min", "dotnet",
           (time.perf_counter() - t0) * 1000,
           f"{len(hosp)} hospitals with {category} capacity; trauma level {h['level']}, ICU free {h['icu']}"
@@ -915,7 +884,14 @@ def _runtimes() -> dict:
                                                kind="poll")
         except Exception:  # noqa: BLE001 - traffic system offline
             _CACHE["runtimes"]["node"] = "offline"
-    return _CACHE["runtimes"]
+    rt = _CACHE["runtimes"]
+    if rt.get("routing", {}).get("mode", "offline") == "offline" and time.time() - _CACHE.get("routing_t", 0) > 5:
+        _CACHE["routing_t"] = time.time()  # offline: look again every few seconds, not on every refresh
+        try:
+            rt["routing"] = _routing_where()
+        except Exception:  # noqa: BLE001 - its own service is down
+            rt["routing"] = {"mode": "offline", "host": ROUTING_HOST}
+    return rt
 
 
 def _brief(inc: dict) -> str:
@@ -935,19 +911,20 @@ def _brief(inc: dict) -> str:
 
 
 def _warm_start() -> None:
-    """Runs once when the gateway starts (--initMethod): loads the road network and brings the other three
-    systems in step with this fresh engine (no ambulance, bed or signal held for an incident it never saw),
-    retrying while their gateways are still starting."""
+    """Runs once when the gateway starts (--initMethod): has road routing load its road network and brings
+    the other three systems in step with this fresh engine (no ambulance, bed or signal held for an incident
+    it never saw), retrying while their gateways are still starting."""
     t0 = time.perf_counter()
-    _roads()
     for attempt in range(1, 41):
         try:
+            roads = _call("routing", "RoadRouter.warm_up", _router().warm_up, kind="poll")
             with _LOCK:
                 _reset()
-                _runtimes()
+                _CACHE["runtimes"] = {}
+                where = _runtimes()["routing"]
                 _fleet(force=True)
-            print(f"[warm start] road network loaded and Java, .NET and Node.js systems in step "
-                  f"after {time.perf_counter() - t0:.1f} s (attempt {attempt})", flush=True)
+            print(f"[warm start] road routing {where['mode']} ({where['host']}): {roads}; Java, .NET and "
+                  f"Node.js systems in step after {time.perf_counter() - t0:.1f} s (attempt {attempt})", flush=True)
             return
         except Exception as e:  # noqa: BLE001 - another gateway is not up yet
             _CACHE["runtimes"] = {}
@@ -1134,13 +1111,12 @@ class GoldenHour:
         _inbound("agent", "find_hospitals", detail=f"{injury_type} near {location}")
         name, (lat, lon) = _resolve_location(location)  # may ask Gemini: outside the lock
         with _LOCK:
-            roads = _roads()
-            node = roads.nearest(lat, lon)
-            dist, _ = roads.dijkstra(node)
             offers = _call("dotnet", "HospitalRegistry.find_beds", _hospitals().find_beds, injury_type, "unknown", 0)
+            dist = _drive_seconds(lat, lon, [{"id": o.hospital_id, "lat": o.lat, "lon": o.lon} for o in offers],
+                                  False, f"road time from {name} to {len(offers)} hospitals") if offers else {}
             rows = []
             for o in offers:
-                secs = dist.get(roads.nearest(o.lat, o.lon))
+                secs = dist.get(o.hospital_id)
                 if secs is not None:
                     rows.append({"hospital": o.hospital_name, "transport_min": round(secs * TRAFFIC_FACTOR / 60, 1),
                                  "icu_free": o.icu_free, "trauma_level": o.trauma_level})
