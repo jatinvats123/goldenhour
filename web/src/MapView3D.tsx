@@ -1,6 +1,6 @@
 // The control room's 3D map: real Noida streets and buildings (OpenStreetMap, via OpenFreeMap), 3D ambulances
 // that drive along their real routes, hospitals drawn as buildings, and a chase camera when an ambulance is tapped.
-// Same data and props as the flat MapView, which stays available behind the 2D button.
+// It is the control room's only map; if it cannot load, the control room shows why and a reload button.
 import { useEffect, useRef, useState } from "react";
 import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";

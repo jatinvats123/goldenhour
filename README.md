@@ -29,7 +29,7 @@ It also handles:
 
 - **Festival-night rush**: 20 calls in 20 seconds, more than there are ambulances. Calls queue, and the most severe call gets the next free unit.
 - **Hospital → 108 transfers**: the C# hospital system books an ALS transfer by calling the Python engine through its generated NuGet package.
-- **3D control-room map**: real Noida streets and buildings in 3D, ambulances that drive along their real routes with lights flashing, and hospitals drawn as buildings. Click an ambulance to follow it to the hospital with a chase camera. The **2D** button switches back to the flat map, and the control room falls back to it by itself if the 3D map cannot load. Phone pages stay flat.
+- **3D control-room map**: real Noida streets and buildings in 3D, ambulances that drive along their real routes with lights flashing, and hospitals drawn as buildings. Click an ambulance to follow it to the hospital with a chase camera. If the 3D map cannot load, the control room says why and offers a **Reload map** button. Phone pages use a light flat map.
 
 ## Architecture
 
