@@ -462,6 +462,248 @@ def _as_bytes(audio) -> bytes:
     return bytes(audio)
 
 
+# ----------------------------------------------------------------------------------------------
+# A photo from the scene. The caller's phone sends it; Gemini looks at it. What it sees can raise the
+# patient's priority, or send the ambulance to a hospital that treats that injury (a burns unit, say).
+# ----------------------------------------------------------------------------------------------
+GEMINI_PHOTO_BUDGET_MS = int(os.environ.get("GEMINI_PHOTO_BUDGET_MS", "12000"))
+MAX_PHOTO_BYTES = 4 * 1024 * 1024
+_PHOTOS: dict = {}  # call id -> what happened to the caller's latest photo, for the caller's phone
+_SEVERITY_WORD = {5: "critical", 4: "serious", 3: "moderate", 2: "minor", 1: "low"}
+_CARE_WORDS = {"burns": "burns", "cardiac": "heart problems", "neuro": "head and brain injuries",
+               "trauma": "serious injuries", "pediatric": "sick children", "obstetric": "pregnancy emergencies",
+               "general": "emergencies"}
+
+_PHOTO_KEYS = """  relevant: boolean, true only if the photo shows the emergency: a patient, an injury or the scene
+  injuries: string, max 15 words, English, what the ambulance crew and hospital need to know from the photo
+  hazards: string, max 10 words, dangers at the scene (fire, smoke, traffic, live wires), or ""
+  category: one of trauma, burns, cardiac, neuro, pediatric, obstetric, general (main hospital specialty needed)
+  severity: integer 1-5 (5 = immediately life-threatening), judged from what the photo shows
+  casualties: integer, injured people visible in the photo (0 if none)
+  confidence: one of low, medium, high"""
+
+
+def _gemini_look(image: bytes, mime_type: str, call: dict) -> tuple:
+    """Gemini looks at the caller's photo, knowing what the caller already said; returns (what it saw, model)."""
+    from google.genai import types
+
+    prompt = f"""You are the call-taker assistant in the Noida (Uttar Pradesh, India) 108 emergency control room.
+A caller has sent this photo from the scene. The call so far: "{call['summary'] or call['category']}"
+(hospital specialty {call['category']}, severity {call['severity']} of 5, {call['casualties']} casualties).
+Judge only what is visible. A photo that shows no emergency (an empty room, a street with nothing wrong, a selfie
+without injury) is not relevant. If the photo is of a printed or on-screen picture, judge what that picture shows.
+Return ONLY a JSON object with exactly these keys:
+{_PHOTO_KEYS}"""
+    raw, model = _gemini_generate([types.Part.from_bytes(data=image, mime_type=mime_type), prompt],
+                                  budget_ms=GEMINI_PHOTO_BUDGET_MS)
+    data = json.loads(raw)
+    data = data[0] if isinstance(data, list) else data
+
+    def number(key: str, low: int, high: int, default: int) -> int:
+        try:
+            return max(low, min(high, int(data.get(key))))
+        except (TypeError, ValueError):
+            return default
+
+    conf = str(data.get("confidence") or "low").lower()
+    return {"relevant": bool(data.get("relevant")), "injuries": str(data.get("injuries") or "").strip()[:140],
+            "hazards": str(data.get("hazards") or "").strip()[:90],
+            "category": data.get("category") if data.get("category") in _CATEGORIES else "",
+            "severity": number("severity", 1, 5, 1), "casualties": number("casualties", 0, 50, 0),
+            "confidence": conf if conf in ("low", "medium", "high") else "low"}, model
+
+
+def _photo_worker(cid: str, n: int, image: bytes, mime_type: str, shift: int) -> None:
+    """Waits for the call to become an incident (Gemini may still be reading the call itself), lets Gemini
+    look at the photo, then applies what it saw. Runs on its own thread: Gemini takes seconds."""
+    def latest() -> bool:  # the caller's phone shows only its newest photo
+        return _SHIFT[0] == shift and _PHOTOS.get(cid, {}).get("n") == n
+
+    def give_up(error: str) -> None:
+        with _LOCK:
+            if latest():
+                _PHOTOS[cid].update(status="failed", error=error)
+
+    inc_id, deadline = None, time.time() + 40
+    while time.time() < deadline:
+        with _LOCK:
+            c = _CALLS.get(cid)
+            if _SHIFT[0] != shift or not c:
+                return
+            if c["status"] == "failed":
+                return give_up("The call itself could not be placed.")
+            inc_id = c.get("incident")
+        if inc_id:
+            break
+        time.sleep(0.3)
+    if not inc_id:
+        return give_up("The call was not placed in time.")
+    with _LOCK:
+        inc = _INCIDENTS.get(inc_id)
+        if not inc:
+            return
+        call = {k: inc[k] for k in ("summary", "category", "severity", "casualties")}
+        inc["_photo"] = {"mime": mime_type, "b64": base64.b64encode(image).decode()}  # for the control room's card
+    size = f"{len(image) / 1024:.0f} KB photo"
+    t0 = time.perf_counter()
+    try:
+        seen, model = _gemini_look(image, mime_type, call)
+    except Exception as e:  # noqa: BLE001 - the ambulance is coming anyway; the photo is a bonus
+        _record("python", "gemini", "generate_content (photo)", (time.perf_counter() - t0) * 1000, False,
+                detail=f"{size} not understood: {str(e)[:80]}")
+        return give_up("Gemini could not look at the photo just now. The ambulance is still coming.")
+    ms = (time.perf_counter() - t0) * 1000
+    _record("python", "gemini", "generate_content (photo)", ms, True,
+            detail=f"{size}: {seen['injuries'] if seen['relevant'] else 'no emergency visible'}")
+    with _LOCK:
+        inc = _INCIDENTS.get(inc_id)
+        if _SHIFT[0] != shift or not inc:
+            return
+        _advance()
+        outcome = _apply_photo(inc, seen, ms, model)
+        if latest():
+            _PHOTOS[cid].update(status="done", injuries=seen["injuries"] if seen["relevant"] else "", outcome=outcome)
+
+
+def _apply_photo(inc: dict, seen: dict, ms: float, model: str) -> str:
+    """Applies what Gemini saw and returns, in plain words, what changed. A photo can raise the priority but
+    never lower it: when the photo shows less than the caller described, the caller's words stand.
+    Caller holds _LOCK."""
+    before_sev, before_cat = inc["severity"], inc["category"]
+    sure = seen["relevant"] and seen["confidence"] != "low"
+    severity = max(before_sev, seen["severity"]) if sure else before_sev
+    category = seen["category"] if sure and seen["category"] not in ("", "general") else before_cat
+    changes = ([f"severity {before_sev} to {severity}"] if severity != before_sev else []) \
+        + ([f"{before_cat} to {category}"] if category != before_cat else [])
+    what = seen["injuries"] if seen["relevant"] and seen["injuries"] else "no emergency visible"
+    inc["photo"] = {"injuries": seen["injuries"] if seen["relevant"] else "", "hazards": seen["hazards"],
+                    "relevant": seen["relevant"], "confidence": seen["confidence"], "severityBefore": before_sev,
+                    "categoryBefore": before_cat, "changed": bool(changes), "outcome": "", "at": time.time()}
+    _step(inc, f"Gemini looked at the caller's photo: {what}", "gemini", ms,
+          f"{model}, confidence {seen['confidence']}" + (f"; hazards: {seen['hazards']}" if seen["hazards"] else "")
+          + (f"; {', '.join(changes)}" if changes else "; no change to the plan"))
+    if sure and seen["casualties"] > inc["casualties"]:
+        inc["casualties"] = seen["casualties"]
+
+    if not changes:
+        outcome = ("Thank you. The photo has gone to the ambulance crew and the hospital." if seen["relevant"]
+                   else "The photo does not show an injury or emergency, so nothing changed.")
+    else:
+        inc.update(severity=severity, category=category)
+        inc["_needsAls"] = inc["_needsAls"] or severity >= 4 or category in ("cardiac", "neuro", "burns")
+        word = _SEVERITY_WORD[severity]
+        if inc["phase"] in ("QUEUED", "PLANNING"):
+            _QUEUE_STATE["dirty"] = True
+            _step(inc, f"Priority raised from the photo: now {word}", "python", 0.0,
+                  "the most severe waiting call gets the next free ambulance")
+            outcome = f"Your case is now marked {word}, so it moves up for the next free ambulance."
+        elif inc["phase"] in ("EN_ROUTE", "ON_SCENE", "TRANSPORTING"):
+            outcome = _switch_hospital(inc, f"photo shows {what}")
+        else:
+            outcome = f"Your case is now marked {word}. The photo has gone to {inc['hospitalName']}."
+    inc["photo"]["outcome"] = outcome
+    return outcome
+
+
+def _switch_hospital(inc: dict, why: str) -> str:
+    """New facts about the patient: choose the hospital again. If another one is better, a bed is held there
+    first, then the old one is released, and the hospital leg gets a new route and green corridor. When the
+    patient is already in the ambulance, the new route starts from where the ambulance is now (a diversion).
+    Returns what changed in plain words. Caller holds _LOCK."""
+    H = _hospitals()
+    t0 = time.perf_counter()
+    inc_id, severity, category = inc["id"], inc["severity"], inc["category"]
+    word, care = _SEVERITY_WORD[severity], _CARE_WORDS.get(category, category)
+    scene_pt = (inc["lat"], inc["lon"])
+    moving = inc["phase"] == "TRANSPORTING"
+    origin = tuple(_unit_position(inc, time.time()) or scene_pt) if moving else scene_pt
+    needs_icu = severity >= 4
+    try:
+        ranked, offered, _load = _rank_hospitals(inc, H, origin)
+    except Exception as e:  # noqa: BLE001 - keep the current booking
+        _step(inc, "Could not look for a better hospital", "dotnet", (time.perf_counter() - t0) * 1000, str(e)[:120])
+        return f"Your case is now marked {word}. {inc['hospitalName']} has been told."
+    _score, eta_hosp, h = ranked[0]
+    same = h["id"] == inc["hospitalId"]
+    if same and (not needs_icu or inc["reservation"].startswith("ICU") or h["icu"] <= 0):
+        _step(inc, f"{h['name']} can treat this: the booking stays", "dotnet", (time.perf_counter() - t0) * 1000,
+              f"{offered} hospitals checked for {category} care; {why}")
+        return f"Your case is now marked {word}. {h['name']} can treat this and has been told."
+
+    old_name, old_rsv = inc["hospitalName"], inc["reservation"]
+    patient = f"{inc['summary'] or category} (sev {severity})"
+    icu = needs_icu and h["icu"] > 0
+    try:
+        rsv = _call("dotnet", "HospitalRegistry.reserve_bed", H.reserve_bed, h["id"], inc_id, category, patient, icu,
+                    detail=f"{h['name']} {'ICU' if icu else 'emergency'} bed")
+    except Exception as e:  # noqa: BLE001 - keep the current booking
+        _step(inc, f"No bed could be held at {h['name']}", "dotnet", (time.perf_counter() - t0) * 1000, str(e)[:120])
+        return f"Your case is now marked {word}. {old_name} has been told."
+    try:
+        _call("dotnet", "HospitalRegistry.cancel_reservation", H.cancel_reservation, old_rsv,
+              detail=f"{old_rsv} at {old_name} released")
+    except Exception:  # noqa: BLE001 - the old bed frees itself at the end of the shift
+        pass
+
+    route_hosp = inc["routeToHospital"] if same else _road_route(
+        origin, (h["lat"], h["lon"]), f"{'ambulance' if moving else 'scene'} to {h['name']}")
+    if moving and not same:  # roads start at the nearest junction: begin exactly where the ambulance is
+        route_hosp = [list(origin)] + route_hosp
+    corridor = dict(inc.get("corridor") or {"signals": 0, "savedMin": 0.0, "note": ""})
+    if not same:
+        # A new plan for the same incident: the traffic system keeps a scene leg that is already running.
+        try:
+            raw = _call("node", "TrafficSignals.plan_corridor", _traffic().plan_corridor, inc["unitId"], inc_id,
+                        json.dumps(inc["routeToScene"]), json.dumps(route_hosp), 0, round(eta_hosp * 60),
+                        detail=f"{inc['unitId']} new hospital leg")
+            plan = json.loads(raw)
+            eta_hosp -= plan["hospital"]["savedSec"] / 60.0
+            saved_sec = plan["scene"]["savedSec"] + plan["hospital"]["savedSec"]
+            corridor.update(signals=plan["scene"]["count"] + plan["hospital"]["count"],
+                            savedMin=int(saved_sec / 6 + 0.5) / 10, note=plan.get("assumptions", corridor["note"]),
+                            sceneSignals=plan["scene"]["count"], hospitalSignals=plan["hospital"]["count"],
+                            sceneSavedSec=plan["scene"]["savedSec"], hospitalSavedSec=plan["hospital"]["savedSec"])
+        except Exception:  # noqa: BLE001 - the corridor is a bonus, never a blocker
+            pass
+    now = time.time()
+    if moving and not same:  # the rest of the trip starts here, from where the ambulance is
+        inc.update(legStart=now, legEnd=now + _wall_seconds(eta_hosp))
+        transport = _real_minutes(now - inc.get("leftSceneAt", now)) + eta_hosp
+    elif moving:
+        transport = inc["etaHospitalMin"]
+    else:
+        transport = eta_hosp
+    # legEnd is the end of the current leg: arrival at the hospital once moving, else the scene or scene time.
+    total = _real_minutes(inc["legEnd"] - inc["createdAt"]) \
+        + (0.0 if moving else eta_hosp + (SCENE_MINUTES if inc["phase"] == "EN_ROUTE" else 0.0))
+    to_go = max(0.0, total - _real_minutes(now - inc["createdAt"]))
+    try:
+        alert = _call("dotnet", "HospitalRegistry.pre_alert", H.pre_alert, rsv, int(round(to_go)),
+                      inc["bloodGroup"] if inc["bloodGroup"] != "unknown" else "O-", 2 if severity >= 4 else 0,
+                      detail=f"ETA {to_go:.0f} min")
+    except Exception as e:  # noqa: BLE001
+        alert = f"pre-alert failed: {str(e)[:80]}"
+    inc.update({
+        "hospitalId": h["id"], "hospitalName": h["name"], "hospitalLat": h["lat"], "hospitalLon": h["lon"],
+        "reservation": rsv, "alert": alert, "routeToHospital": route_hosp, "_cumHosp": _cumulative(route_hosp),
+        "etaHospitalMin": round(transport, 1), "projectedTotalMin": round(total, 1),
+        "withinGoldenHour": total <= GOLDEN_HOUR_MIN, "corridor": corridor,
+        "alternatives": [{"name": r[2]["name"], "eta": round(r[1], 1), "icu": r[2]["icu"]} for r in ranked[1:4]],
+    })
+    if moving and not same:
+        _start_corridor_leg(inc, "hospital")
+    label = f"ICU bed {rsv} held at {h['name']}" if same \
+        else f"{'Diverted' if moving else 'Switched'} to {h['name']} for {care}"
+    _step(inc, label, "dotnet", (time.perf_counter() - t0) * 1000,
+          f"{why}; {'emergency bed' if same else old_name} {old_rsv} released, {rsv} held, team pre-alerted")
+    if same:
+        return f"Your case is now marked {word}. An ICU bed is held at {h['name']}."
+    if moving:
+        return (f"Your case is now marked {word}. The ambulance is changing course to {h['name']}, "
+                f"which is better equipped for {care}.")
+    return f"Your case is now marked {word}. The ambulance will take the patient to {h['name']}, which is better equipped for {care}."
+
+
 def _nearest_landmark(lat: float, lon: float, max_km: float = 1.5) -> str:
     name, (llat, llon) = min(_LANDMARKS.items(), key=lambda kv: _haversine_km((lat, lon), kv[1]))
     return name if _haversine_km((lat, lon), (llat, llon)) <= max_km else ""
@@ -599,6 +841,51 @@ def _candidates(D, scene_pt, level: str, why: str) -> list:
         raise
 
 
+def _rank_hospitals(inc: dict, H, scene_pt) -> tuple:
+    """Hospitals that can take this patient, best first, as (score, transport minutes, hospital); also how
+    many hospitals offered a bed and how many patients are already heading to each."""
+    category, severity = inc["category"], inc["severity"]
+    needs_icu = severity >= 4
+    icu_min = 1 if needs_icu else 0
+    offers: list = []
+    for cat, min_icu, why in ((category, icu_min, f"{category} {'ICU' if needs_icu else 'bed'}, blood {inc['bloodGroup']}"),
+                              ("trauma", icu_min, "no specialty bed, widening to trauma"),
+                              ("any", 0, "widening to any bed")):
+        offers = [o for o in _call("dotnet", "HospitalRegistry.find_beds", H.find_beds, cat, inc["bloodGroup"],
+                                   min_icu, detail=why) if o.hospital_id != inc.get("_exclude")]
+        if offers:
+            break
+    if not offers:
+        raise RuntimeError("No hospital bed free in the district")
+    hosp = [{"id": o.hospital_id, "name": o.hospital_name, "lat": o.lat, "lon": o.lon, "icu": o.icu_free,
+             "blood": o.blood_units, "level": o.trauma_level} for o in offers]
+    from_scene = _drive_seconds(scene_pt[0], scene_pt[1],
+                                [{"id": h["id"], "lat": h["lat"], "lon": h["lon"]} for h in hosp], False,
+                                f"road time from the scene to {len(hosp)} hospitals")
+    # Patients already heading to each emergency department. Every one adds minutes to that hospital's
+    # score (fewer for critical patients), so a surge spreads out instead of swamping the nearest ED.
+    # A patient being re-planned does not count against its own hospital.
+    load: dict = {}
+    for other in _INCIDENTS.values():
+        if other is not inc and other.get("phase") != "HANDED_OVER" and other.get("hospitalId"):
+            load[other["hospitalId"]] = load.get(other["hospitalId"], 0) + 1
+    ranked = []
+    for h in hosp:
+        secs = from_scene.get(h["id"])
+        if secs is None:
+            continue
+        eta = secs * TRAFFIC_FACTOR / 60.0
+        score = eta + (h["level"] - 1) * (4 if severity >= 4 else 1.5)
+        score += load.get(h["id"], 0) * (4 if severity >= 4 else 6)
+        if inc["bloodGroup"] != "unknown" and h["blood"] < 2:
+            score += 5
+        ranked.append((score, eta, h))
+    if not ranked:
+        raise RuntimeError("No hospital reachable by road")
+    ranked.sort(key=lambda r: r[0])
+    return ranked, len(hosp), load
+
+
 def _plan(inc: dict) -> dict:
     D = _dispatch()
     H = _hospitals()
@@ -650,48 +937,13 @@ def _plan(inc: dict) -> dict:
     #    A transfer never goes back to the hospital that asked for it.
     t0 = time.perf_counter()
     needs_icu = severity >= 4
-    icu_min = 1 if needs_icu else 0
-    offers: list = []
-    for cat, min_icu, why in ((category, icu_min, f"{category} {'ICU' if needs_icu else 'bed'}, blood {inc['bloodGroup']}"),
-                              ("trauma", icu_min, "no specialty bed, widening to trauma"),
-                              ("any", 0, "widening to any bed")):
-        offers = [o for o in _call("dotnet", "HospitalRegistry.find_beds", H.find_beds, cat, inc["bloodGroup"],
-                                   min_icu, detail=why) if o.hospital_id != inc.get("_exclude")]
-        if offers:
-            break
-    if not offers:
-        raise RuntimeError("No hospital bed free in the district")
-    hosp = [{"id": o.hospital_id, "name": o.hospital_name, "lat": o.lat, "lon": o.lon, "icu": o.icu_free,
-             "blood": o.blood_units, "level": o.trauma_level} for o in offers]
-    from_scene = _drive_seconds(scene_pt[0], scene_pt[1],
-                                [{"id": h["id"], "lat": h["lat"], "lon": h["lon"]} for h in hosp], False,
-                                f"road time from the scene to {len(hosp)} hospitals")
-    # Patients already heading to each emergency department. Every one adds minutes to that hospital's
-    # score (fewer for critical patients), so a surge spreads out instead of swamping the nearest ED.
-    load: dict = {}
-    for other in _INCIDENTS.values():
-        if other.get("phase") != "HANDED_OVER" and other.get("hospitalId"):
-            load[other["hospitalId"]] = load.get(other["hospitalId"], 0) + 1
-    ranked = []
-    for h in hosp:
-        secs = from_scene.get(h["id"])
-        if secs is None:
-            continue
-        eta = secs * TRAFFIC_FACTOR / 60.0
-        score = eta + (h["level"] - 1) * (4 if severity >= 4 else 1.5)
-        score += load.get(h["id"], 0) * (4 if severity >= 4 else 6)
-        if inc["bloodGroup"] != "unknown" and h["blood"] < 2:
-            score += 5
-        ranked.append((score, eta, h))
-    if not ranked:
-        raise RuntimeError("No hospital reachable by road")
-    ranked.sort(key=lambda r: r[0])
+    ranked, offered, load = _rank_hospitals(inc, H, scene_pt)
     _score, eta_hosp, h = ranked[0]
     route_hosp = _road_route(scene_pt, (h["lat"], h["lon"]), f"scene to {h['name']}")
     alternatives = [{"name": r[2]["name"], "eta": round(r[1], 1), "icu": r[2]["icu"]} for r in ranked[1:4]]
     _step(inc, f"{h['name']} selected, transport {eta_hosp:.0f} min", "dotnet",
           (time.perf_counter() - t0) * 1000,
-          f"{len(hosp)} hospitals with {category} capacity; trauma level {h['level']}, ICU free {h['icu']}"
+          f"{offered} hospitals with {category} capacity; trauma level {h['level']}, ICU free {h['icu']}"
           + (f", {load[h['id']]} already inbound" if load.get(h["id"]) else ""))
 
     # 3. Commit: Java assigns the unit, .NET holds the bed and alerts the emergency department.
@@ -721,7 +973,8 @@ def _plan(inc: dict) -> dict:
         saved_sec = plan["scene"]["savedSec"] + plan["hospital"]["savedSec"]
         saved = int(saved_sec / 6 + 0.5) / 10  # minutes, rounded half-up like the traffic system's own totals
         corridor = {"signals": n, "savedMin": saved, "note": plan.get("assumptions", ""),
-                    "sceneSignals": plan["scene"]["count"], "hospitalSignals": plan["hospital"]["count"]}
+                    "sceneSignals": plan["scene"]["count"], "hospitalSignals": plan["hospital"]["count"],
+                    "sceneSavedSec": plan["scene"]["savedSec"], "hospitalSavedSec": plan["hospital"]["savedSec"]}
         _step(inc, f"Green corridor: {n} signals held green, {saved:.1f} min saved", "node", ms,
               f"Traffic system (Node.js); assumes {plan.get('assumptions', '')}")
     except Exception as e:  # noqa: BLE001
@@ -802,7 +1055,7 @@ def _advance() -> None:
                   "ON_SCENE", detail=f"{inc['unitId']} on scene")
             phase = "ON_SCENE"
         if phase == "ON_SCENE" and now >= inc["legEnd"]:
-            inc.update(phase="TRANSPORTING", legStart=inc["legEnd"],
+            inc.update(phase="TRANSPORTING", legStart=inc["legEnd"], leftSceneAt=inc["legEnd"],
                        legEnd=inc["legEnd"] + _wall_seconds(inc["etaHospitalMin"]))
             _call("java", "AmbulanceDispatch.update_unit", D.update_unit, inc["unitId"], inc["lat"], inc["lon"],
                   "TRANSPORTING", detail=f"{inc['unitId']} leaving scene")
@@ -940,6 +1193,7 @@ def _reset() -> str:
     _PAIR_STATS.clear()
     _INCIDENTS.clear()
     _CALLS.clear()
+    _PHOTOS.clear()
     _TRACK_OPENED.clear()
     _FESTIVAL_STATE["running"] = False
     _QUEUE_STATE.update(dirty=False, next_try=0.0)
@@ -1252,11 +1506,52 @@ class ControlRoom:
             if not c:
                 return json.dumps({"error": "Unknown call"})
             out = {"call": {k: c[k] for k in ("id", "status", "error", "text")}}
+            p = _PHOTOS.get(c["id"])
+            if p:
+                out["photo"] = {k: p[k] for k in ("status", "error", "injuries", "outcome", "n")}
             inc = _INCIDENTS.get(c.get("incident") or "")
             if inc:  # the caller's phone shows the same live map as the family's link
                 out["incident"] = dict(_family_view(inc, time.time()), trackToken=inc["trackToken"],
                                        summary=inc["summary"])
             return json.dumps(out)
+
+    @staticmethod
+    def report_photo(call_id: str, image_base64: str, mime_type: str) -> str:
+        """Caller's phone screen only: a photo of the scene for the caller's own call (e.g. CALL-004), as
+        base64 JPEG or PNG. Gemini looks at it; what it sees can raise the patient's priority or change the
+        hospital. AI agents never use this."""
+        cid = call_id.strip().upper()
+        try:
+            image = base64.b64decode(image_base64)
+        except Exception:  # noqa: BLE001
+            return json.dumps({"error": "That photo could not be read."})
+        if len(image) < 500:
+            return json.dumps({"error": "That photo could not be read."})
+        if len(image) > MAX_PHOTO_BYTES:
+            return json.dumps({"error": "That photo is too large."})
+        mime = mime_type if mime_type in ("image/jpeg", "image/png", "image/webp") else "image/jpeg"
+        with _LOCK:
+            if cid not in _CALLS:
+                return json.dumps({"error": "Unknown call"})
+            _inbound("phone", "ControlRoom.report_photo", detail=f"{len(image) / 1024:.0f} KB photo for {cid}")
+            n = _PHOTOS.get(cid, {}).get("n", 0) + 1
+            _PHOTOS[cid] = {"status": "looking", "error": "", "injuries": "", "outcome": "", "n": n}
+            shift = _SHIFT[0]
+        threading.Thread(target=_photo_worker, args=(cid, n, image, mime, shift), daemon=True,
+                         name=f"photo-{cid}-{n}").start()
+        return json.dumps({"ok": True, "n": n})
+
+    @staticmethod
+    def incident_photo(incident_id: str) -> str:
+        """Control-room screen only: the photo a caller sent for one incident, as base64, for its card.
+        AI agents use get_incident, which includes what Gemini saw in the photo."""
+        with _LOCK:
+            inc = _INCIDENTS.get(incident_id.strip().upper())
+            p = inc.get("_photo") if inc else None
+            if not p:
+                return json.dumps({"error": "No photo for this incident"})
+            _inbound("browser", "ControlRoom.incident_photo", detail=f"{inc['id']} photo")
+            return json.dumps({"mime": p["mime"], "data": p["b64"]})
 
     @staticmethod
     def track(token: str) -> str:

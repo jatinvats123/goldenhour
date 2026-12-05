@@ -56,6 +56,8 @@ export interface Incident {
   legEnd?: number;
   arrivedSceneAt?: number;
   arrivedHospitalAt?: number;
+  leftSceneAt?: number;
+  photo?: PhotoFinding;
 }
 
 export interface Unit {
@@ -177,8 +179,18 @@ export interface FamilyView {
   error?: string;
 }
 
+/** What happened to the photo the caller sent: Gemini looking, then what it saw and what that changed. */
+export interface PhotoStatus { status: "looking" | "done" | "failed"; error: string; injuries: string; outcome: string; n: number }
+
+/** On the incident: what Gemini saw in the caller's photo. */
+export interface PhotoFinding {
+  injuries: string; hazards: string; relevant: boolean; confidence: string;
+  severityBefore: number; categoryBefore: string; changed: boolean; outcome: string; at: number;
+}
+
 export interface CallStatus {
   call?: { id: string; status: CallState["status"]; error: string; text: string };
+  photo?: PhotoStatus;
   incident?: FamilyView;
   error?: string;
 }

@@ -49,17 +49,20 @@ button:focus-visible, a:focus-visible, select:focus-visible { outline: 2px solid
 .app > header { grid-row: 1; } .app > .agent-banner { grid-row: 2; } .app > main { grid-row: 3; } .app > .trace { grid-row: 4; }
 
 /* header */
-header { display: flex; align-items: center; gap: 24px; padding: 9px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
-.brand { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 0 1 auto; }
+/* On a narrow window the tagline gives way first; after that the numbers and buttons wrap to a new row.
+   The brand is never narrower than the logo and the name, so nothing slides under "GoldenHour". */
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; padding: 9px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.brand { display: flex; align-items: center; gap: 10px; flex: 1 1 0; max-width: max-content; min-width: min-content; }
 .brand > div { min-width: 0; }
 .logo { width: 30px; height: 30px; flex: none; fill: none; stroke: var(--accent); stroke-width: 3; stroke-linecap: round; }
-.brand .name { font-size: 18px; font-weight: 700; color: var(--text); }
-.brand .tag { color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.kpis { display: flex; gap: 22px; padding-left: 22px; border-left: 1px solid var(--line); flex: none; }
+.brand .name { font-size: 18px; font-weight: 700; color: var(--text); white-space: nowrap; }
+/* One line, cut at a word. It may wrap by word, so its narrowest width is one word, not the whole line. */
+.brand .tag { color: var(--muted); font-size: 11.5px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; line-clamp: 1; overflow: hidden; }
+.kpis { display: flex; flex-wrap: wrap; gap: 6px 22px; padding-left: 22px; border-left: 1px solid var(--line); flex: 0 1 auto; min-width: 0; }
 .kpis div { display: flex; flex-direction: column; line-height: 1.15; }
 .kpis b { font-size: 18px; font-weight: 600; }
 .kpis span { color: var(--muted); font-size: 11px; white-space: nowrap; }
-.head-right { display: flex; align-items: center; gap: 8px; margin-left: auto; flex: none; }
+.head-right { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-left: auto; flex: 0 1 auto; min-width: 0; }
 .head-btn { background: var(--raised); color: var(--text); border: 1px solid var(--line2); border-radius: var(--r); padding: 6px 11px;
   font-weight: 600; font-size: 12px; white-space: nowrap; }
 .head-btn:hover { border-color: var(--muted); }
@@ -162,6 +165,8 @@ textarea::placeholder { color: var(--muted); }
 .inc-facts > div:not(.card-links) { display: grid; grid-template-columns: 72px minmax(0, 1fr); }
 .inc-facts .k { color: var(--muted); }
 .inc-facts b.green { color: var(--ok); }
+.inc-facts b.accent { color: var(--accent); }
+.inc-photo { display: block; width: 100%; max-height: 190px; object-fit: cover; border-radius: var(--r-s); border: 1px solid var(--line); margin: 4px 0 2px; }
 .ok { color: var(--ok); } .bad { color: var(--crit); }
 .steps { margin: 8px 0 0; padding-left: 0; list-style: none; display: grid; gap: 5px; border-top: 1px solid var(--line); padding-top: 8px; }
 .steps li { font-size: 12px; }
@@ -333,6 +338,13 @@ body.phone-body { overflow: auto; font-size: 15px; }
 .talk small { font-size: 12px; font-weight: 500; opacity: .85; }
 .talk.on { background: #c04437; }
 .talk:disabled { opacity: .6; }
+.photo-card { gap: 10px; }
+.photo-row { display: flex; gap: 12px; align-items: flex-start; }
+.photo-row img { width: 96px; height: 96px; object-fit: cover; border-radius: var(--r); border: 1px solid var(--line2); flex: none; }
+.photo-text { flex: 1; min-width: 0; font-size: 14px; color: var(--text2); line-height: 1.4; }
+.photo-text .seen { color: var(--text); font-weight: 600; margin-bottom: 4px; }
+.photo-text .outcome { color: var(--text2); }
+.photo-bad { color: var(--crit); font-size: 14px; }
 .ph-lang { font-size: 12.5px; color: var(--muted); display: flex; gap: 6px; align-items: center; }
 .ph-lang button { background: transparent; border: 1px solid var(--line); color: var(--muted); border-radius: var(--r-s); padding: 2px 10px; }
 .ph-lang button.on { color: var(--text); border-color: var(--line2); background: var(--raised); }

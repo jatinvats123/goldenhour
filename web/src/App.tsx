@@ -104,10 +104,12 @@ function journey(inc: Incident, now: number, simSpeed: number): Journey {
       scene = m(inc.arrivedSceneAt ?? inc.legStart); leave = m(inc.legEnd); hosp = leave + inc.etaHospitalMin;
       break;
     case "TRANSPORTING":
-      scene = m(inc.arrivedSceneAt); leave = m(inc.legStart); hosp = m(inc.legEnd);
+      // After a diversion the leg restarts from where the ambulance was, so leftSceneAt is when it really left.
+      scene = m(inc.arrivedSceneAt); leave = m(inc.leftSceneAt ?? inc.legStart); hosp = m(inc.legEnd);
       break;
     case "HANDED_OVER":
-      hosp = inc.actualTotalMin ?? m(inc.arrivedHospitalAt); leave = hosp - inc.etaHospitalMin; scene = m(inc.arrivedSceneAt);
+      hosp = inc.actualTotalMin ?? m(inc.arrivedHospitalAt); scene = m(inc.arrivedSceneAt);
+      leave = inc.leftSceneAt ? m(inc.leftSceneAt) : hosp - inc.etaHospitalMin;
       break;
   }
   if (Number.isNaN(scene)) scene = leave - 4;
@@ -163,6 +165,38 @@ function SourceTags({ inc }: { inc: Incident }) {
       {inc.source === "festival" && <span className="rt rt-fest">festival night</span>}
       {inc.source === "hospital" && <span className="rt rt-net">hospital transfer</span>}
       {inc.voice && <span className="rt rt-gem">voice</span>}
+      {inc.photo && <span className="rt rt-gem">photo</span>}
+    </>
+  );
+}
+
+// Callers' photos, fetched once when a card is opened (keyed by the photo's time, so a new photo is fetched).
+const PHOTOS = new Map<string, string>();
+
+/** What Gemini saw in the caller's photo; the photo itself when the card is open. */
+function PhotoLine({ inc, open }: { inc: Incident; open: boolean }) {
+  const p = inc.photo;
+  const key = p ? `${inc.id}:${p.at}` : "";
+  const [src, setSrc] = useState(() => PHOTOS.get(key) ?? "");
+  useEffect(() => {
+    setSrc(PHOTOS.get(key) ?? "");
+    if (!open || !key || PHOTOS.has(key)) return;
+    let alive = true;
+    command.incidentPhoto(inc.id).then((raw) => {
+      const r = JSON.parse(raw);
+      if (!r.data) return;
+      PHOTOS.set(key, `data:${r.mime};base64,${r.data}`);
+      if (alive) setSrc(PHOTOS.get(key)!);
+    }).catch(() => { /* the card simply shows no picture */ });
+    return () => { alive = false; };
+  }, [open, key, inc.id]);
+  if (!p) return null;
+  return (
+    <>
+      <div><span className="k">Photo</span><span>{p.relevant && p.injuries ? p.injuries : "no emergency visible"}
+        {p.hazards && <> · <span className="bad">{p.hazards}</span></>}
+        {p.changed && <> · <b className="accent">changed the plan</b></>}</span></div>
+      {open && src && <img className="inc-photo" src={src} alt={`The caller's photo for ${inc.id}`} />}
     </>
   );
 }
@@ -219,6 +253,7 @@ function IncidentCard({ inc, focused, onFocus, now, simSpeed, fleet, queuePos }:
         <>
           <JourneyBar inc={inc} j={j} />
           <div className="inc-note">All {fleet} ambulances are busy. The most serious call gets the next free one.</div>
+          {inc.photo && <div className="inc-facts"><PhotoLine inc={inc} open={focused} /></div>}
         </>
       )}
       {(moving || done) && (
@@ -240,6 +275,7 @@ function IncidentCard({ inc, focused, onFocus, now, simSpeed, fleet, queuePos }:
             {inc.corridor && inc.corridor.signals > 0 && (
               <div title={`Simulated: ${inc.corridor.note}`}><span className="k">Signals</span><span><b className="green">{inc.corridor.signals} held green</b> · {inc.corridor.savedMin.toFixed(1)} min saved</span></div>
             )}
+            <PhotoLine inc={inc} open={focused} />
             <div className="card-links">
               <a href={`/track/${inc.trackToken}`} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>Family tracking link ↗</a>
             </div>

@@ -60,6 +60,12 @@ export const command = {
       `${(wav.length / 1024).toFixed(0)} KB voice call`),
   reportAt: (text: string, lat: number, lon: number) =>
     traced("python", "ControlRoom.reportCallAt", "action", () => ControlRoom.reportCallAt(text, lat, lon), text.slice(0, 70)),
+  /** A photo of the scene from the caller's phone: base64 JPEG (the Graft has no binary type), for Gemini. */
+  reportPhoto: (callId: string, jpegBase64: string) =>
+    traced("python", "ControlRoom.reportPhoto", "action", () => ControlRoom.reportPhoto(callId, jpegBase64, "image/jpeg"),
+      `${Math.round((jpegBase64.length * 3) / 4 / 1024)} KB photo`),
+  incidentPhoto: (incidentId: string) =>
+    traced("python", "ControlRoom.incidentPhoto", "action", () => ControlRoom.incidentPhoto(incidentId), incidentId),
   callStatus: (callId: string) =>
     traced("python", "ControlRoom.callStatus", "poll", () => ControlRoom.callStatus(callId)),
   track: (token: string) => traced("python", "ControlRoom.track", "poll", () => ControlRoom.track(token)),

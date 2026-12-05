@@ -71,12 +71,21 @@ class TrafficSignals {
    * Returns JSON with the signals on each leg and the seconds saved by holding them green.
    */
   static planCorridor(unitId, incidentId, sceneRouteJson, hospitalRouteJson, driveSceneSec, driveHospitalSec) {
+    // Planning again for the same incident (the patient now needs a different hospital) replaces only the
+    // hospital leg: the scene leg, which may already be running, is kept and not counted twice. A hospital
+    // leg already running (the ambulance is being diverted) gives back its count; the new leg counts instead.
+    const old = corridors.get(String(unitId));
+    const replan = old && old.incidentId === String(incidentId);
+    if (replan && old.legs.hospital.active) {
+      totals.signalsPreempted -= old.legs.hospital.signals.length;
+      totals.secondsSaved -= old.legs.hospital.savedSec;
+    }
     const legs = {
-      scene: planLeg(JSON.parse(sceneRouteJson || "[]"), Number(driveSceneSec)),
+      scene: replan ? old.legs.scene : planLeg(JSON.parse(sceneRouteJson || "[]"), Number(driveSceneSec)),
       hospital: planLeg(JSON.parse(hospitalRouteJson || "[]"), Number(driveHospitalSec)),
     };
     corridors.set(String(unitId), { unitId: String(unitId), incidentId: String(incidentId), legs });
-    totals.corridors += 1;
+    if (!replan) totals.corridors += 1;
     const view = (l) => ({ signals: l.signals.map((s) => s.name), count: l.signals.length, savedSec: l.savedSec });
     return JSON.stringify({
       unitId, incidentId, scene: view(legs.scene), hospital: view(legs.hospital),

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { command } from "./graft";
 import { startRecording, type Recorder } from "./recorder";
 import { FamilyStatus, LiveMap, PhoneShell } from "./track";
-import type { CallStatus } from "./types";
+import type { CallStatus, PhotoStatus } from "./types";
 
 // The area the demo's road network covers (Noida). GPS outside it is ignored by the engine.
 const inNoida = (lat: number, lon: number) => lat >= 28.47 && lat <= 28.64 && lon >= 77.29 && lon <= 77.46;
@@ -14,6 +14,85 @@ const MAX_RECORDING_S = 30;
 const touch = window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
 
 type Gps = { lat: number; lon: number; acc: number };
+
+/** A camera photo is often 4000 px and several MB. It travels as a 1280 px JPEG: plenty for Gemini, quick on a
+ *  phone network. Returns base64 without the data: prefix, and the same image for the preview. */
+async function shrinkPhoto(file: File): Promise<{ b64: string; preview: string }> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((ok, fail) => {
+      const i = new Image();
+      i.onload = () => ok(i);
+      i.onerror = () => fail(new Error("That file could not be opened as a photo."));
+      i.src = url;
+    });
+    const scale = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * scale);
+    c.height = Math.round(img.naturalHeight * scale);
+    c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+    const preview = c.toDataURL("image/jpeg", 0.82);
+    return { b64: preview.slice(preview.indexOf(",") + 1), preview };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** "Send a photo of the scene": Gemini looks at it in the control room, and the caller sees what it saw and
+ *  what that changed (a higher priority, a hospital with a burns unit). */
+function PhotoCard({ callId, photo }: { callId: string; photo?: PhotoStatus }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [preview, setPreview] = useState("");
+  const [sent, setSent] = useState(0);        // the number the engine gave our newest photo
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+
+  const pick = async (file?: File) => {
+    if (!file) return;
+    setError("");
+    setSending(true);
+    try {
+      const shot = await shrinkPhoto(file);
+      setPreview(shot.preview);
+      const res = JSON.parse(await command.reportPhoto(callId, shot.b64));
+      if (res.error) throw new Error(res.error);
+      setSent(res.n);
+    } catch (e) {
+      setError(String((e as Error)?.message ?? e).slice(0, 160));
+    } finally {
+      setSending(false);
+      if (input.current) input.current.value = "";
+    }
+  };
+  const mine = photo && photo.n === sent ? photo : undefined;   // not an older photo's answer
+  const looking = !error && (sending || (sent > 0 && (!mine || mine.status === "looking")));
+
+  return (
+    <div className="ph-card photo-card">
+      <input ref={input} type="file" accept="image/*" capture="environment" hidden onChange={(e) => pick(e.target.files?.[0])} />
+      {!preview && <div><b>Send a photo of the scene.</b> It helps the crew and the hospital get ready. A photo can raise the priority, never lower it.</div>}
+      {preview && (
+        <div className="photo-row">
+          <img src={preview} alt="Your photo of the scene" />
+          <div className="photo-text">
+            {looking && <><span className="spinner" /> Gemini is looking at your photo…</>}
+            {!looking && mine?.status === "done" && <>
+              {mine.injuries && <div className="seen">Seen: {mine.injuries}</div>}
+              <div className="outcome">{mine.outcome}</div>
+            </>}
+            {!looking && (error || mine?.status === "failed") && <div className="photo-bad">{error || mine?.error}</div>}
+          </div>
+        </div>
+      )}
+      {!preview && error && <div className="photo-bad">{error}</div>}
+      {!looking && (
+        <button className={`ph-btn${preview ? " ghost" : ""}`} onClick={() => input.current?.click()}>
+          {preview ? "Send another photo" : "Take a photo"}
+        </button>
+      )}
+    </div>
+  );
+}
 
 export default function CallerPage() {
   const [gps, setGps] = useState<Gps | null>(null);
@@ -154,6 +233,10 @@ export default function CallerPage() {
         {inc && <>
           {c?.text && <div className="ph-quote heard">You said: “{c.text}”</div>}
           <FamilyStatus v={inc} />
+        </>}
+        {/* One card in one place, so a photo sent while Gemini reads the call stays on screen after. */}
+        {c?.status !== "failed" && <PhotoCard callId={callId} photo={status?.photo} />}
+        {inc && <>
           <LiveMap v={inc} />
           <div className="ph-card share">
             <div><b>Tell your family.</b> They can follow the ambulance with this private link (no call details).</div>
