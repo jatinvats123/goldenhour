@@ -67,10 +67,13 @@ services:
       DIST: /app/dist
       PORT: "8080"
       COMMAND_WS: ws://command:80/ws
+      HOSPITAL_WS: ws://hospital:80/ws
+      TRAFFIC_WS: ws://traffic:80/ws
+      TUNNEL_INFO: http://tunnel:7900/quicktunnel
     volumes:
       - ./web/serve.mjs:/app/serve.mjs:ro
       - ./web/dist:/app/dist:ro
-    depends_on: [command]
+    depends_on: [command, hospital, traffic]
 
   tunnel:
     image: cloudflare/cloudflared:2026.12.0
